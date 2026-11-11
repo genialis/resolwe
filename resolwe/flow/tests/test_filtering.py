@@ -1,21 +1,25 @@
 # pylint: disable=missing-docstring
+import asyncio
 import datetime
 import importlib
 import threading
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
+from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.contrib.postgres.search import SearchQuery
 from django.core.management import call_command
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Case, Value, When
+from django.test import SimpleTestCase
 from django.urls import reverse
 from django.utils.timezone import get_current_timezone
 from rest_framework import status
 from rest_framework.test import APIClient, APIRequestFactory, force_authenticate
 
+from resolwe.flow.managers.listener.listener import ListenerProtocol
 from resolwe.flow.models import (
     AnnotationField,
     Collection,
@@ -1977,3 +1981,20 @@ class AnnotationSearchMigrationLockTest(TestCase):
                 )
                 locked = {row[0] for row in cursor.fetchall()}
         self.assertEqual(locked, {"flow_annotationvalue"})
+
+
+class EntitySearchTaskTest(SimpleTestCase):
+    @patch("resolwe.flow.managers.listener.listener.logger")
+    @patch("resolwe.flow.managers.listener.listener.rebuild_entity_search")
+    def test_rebuilds_periodically_after_errors(self, rebuild, logger):
+        # The cancellation stops the loop after the third rebuild.
+        rebuild.side_effect = [RuntimeError("error"), 1, asyncio.CancelledError()]
+
+        with self.assertRaises(asyncio.CancelledError):
+            async_to_sync(ListenerProtocol.entity_search_task)(None, interval=0)
+
+        self.assertEqual(rebuild.call_count, 3)
+        self.assertEqual(
+            logger.exception.call_args_list,
+            [call("Error rebuilding the entity search vectors.")],
+        )
