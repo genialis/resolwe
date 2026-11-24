@@ -2,7 +2,6 @@
 
 from django.contrib.auth.models import User
 from django.contrib.contenttypes.models import ContentType
-from django.db import IntegrityError
 from drf_spectacular.utils import extend_schema
 from rest_framework import serializers
 from rest_framework.decorators import action
@@ -72,14 +71,9 @@ class ObservableMixin:
 
         try:
             subscription.subscribe(content_type, object_ids, change_types)
-        except IntegrityError:
-            # When the websocket of the session closes while subscribing, its
-            # disconnect handler deletes the new subscription and adding the
-            # next observer to it violates the foreign key. Each observer is added
-            # in its own transaction, so the error is raised here and not when the
-            # request commits.
-            if Subscription.objects.filter(pk=subscription.pk).exists():
-                raise
+        except Subscription.DoesNotExist:
+            # The disconnect handler of the session deleted the new subscription
+            # when its websocket closed during the request.
             raise NotFound(f"Session {session_id} was closed.")
 
         serializer = ObserverSubscriptionSerializer(

@@ -1685,6 +1685,7 @@ class ObserverAPITestCase(TransactionResolweAPITestCase):
         self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
         self.assertEqual(str(resp.data["detail"]), "Session test was closed.")
         self.assertFalse(Subscription.objects.exists())
+        self.assertFalse(Observer.objects.exists())
 
     def test_subscribe_to_forbidden_object(self):
         resp = self._post(user=self.user_bob, data={"session_id": "test", "ids": [42]})

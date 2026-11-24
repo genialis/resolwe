@@ -3,6 +3,7 @@
 from typing import Union
 
 from django import dispatch
+from django.conf import settings
 from django.db.models import Model
 from django.db.models import signals as model_signals
 
@@ -10,7 +11,7 @@ from resolwe.flow.models import Collection, Data, Entity
 from resolwe.flow.signals import post_duplicate
 from resolwe.permissions.models import Permission
 
-from .models import Observable, Observer
+from .models import Observable, Observer, Subscription
 from .protocol import (
     ChangeType,
     post_container_changed,
@@ -130,6 +131,24 @@ def observe_model_deletion(sender: type, instance: Model, **kwargs):
     if isinstance(instance, Observable):
         Observer.observe_instance_changes(instance, ChangeType.DELETE)
         Observer.observe_instance_container(instance, ChangeType.DELETE)
+
+
+@dispatch.receiver(model_signals.pre_delete, sender=settings.AUTH_USER_MODEL)
+@skip_in_migrations
+def lock_user_subscriptions(sender: type, instance: Model, **kwargs):
+    """Lock the subscriptions of the user before they are deleted.
+
+    The cascade deletes the links of the subscriptions to the observers before the
+    subscriptions, without locking them. Lock the subscriptions first, in the same
+    order as :meth:`Subscription.delete`, so a concurrent disconnect of a session of
+    the user cannot deadlock with the cascade.
+    """
+    list(
+        Subscription.objects.filter(user=instance)
+        .order_by("pk")
+        .select_for_update()
+        .values_list("pk", flat=True)
+    )
 
 
 @dispatch.receiver(post_duplicate)
