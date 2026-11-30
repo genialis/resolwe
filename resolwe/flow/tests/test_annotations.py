@@ -621,6 +621,42 @@ class AnnotationFieldRelabelTest(TestCase):
         self.assertEqual(self.field.type, AnnotationType.STRING.value)
         self.assertEqual(self.field.vocabulary, {"a": "A", "b": "B", "c": "C"})
 
+    def test_vocabulary_not_in_update_fields(self):
+        """A vocabulary left out of update_fields is neither saved nor applied."""
+        self.field.label = "New label"
+        self.field.vocabulary = {"a": "A2", "b": "B2", "c": "C2"}
+        self.field.save(update_fields=["label"])
+
+        self.assertEqual(self._labels(), ["A", "B", "C", "A"])
+        stored = AnnotationField.objects.get(pk=self.field.pk)
+        self.assertEqual(stored.label, "New label")
+        self.assertEqual(stored.vocabulary, {"a": "A", "b": "B", "c": "C"})
+
+        # Saving the vocabulary later relabels the values.
+        self.field.save(update_fields=["vocabulary"])
+        self.assertEqual(self._labels(), ["A2", "B2", "C2", "A"])
+
+    def test_vocabulary_in_update_fields_iterator(self):
+        """A vocabulary saved through a one-shot update_fields relabels the values."""
+        self.field.vocabulary = {"a": "A2", "b": "B2", "c": "C2"}
+        self.field.save(update_fields=iter(["vocabulary"]))
+
+        self.assertEqual(self._labels(), ["A2", "B2", "C2", "A"])
+
+    def test_type_not_in_update_fields(self):
+        """A type left out of update_fields does not revalidate the values."""
+        self.field.label = "New label"
+        self.field.type = AnnotationType.INTEGER.value
+        self.field.save(update_fields=["label"])
+
+        stored = AnnotationField.objects.get(pk=self.field.pk)
+        self.assertEqual(stored.label, "New label")
+        self.assertEqual(stored.type, AnnotationType.STRING.value)
+
+        # Saving the type later revalidates the values.
+        with self.assertRaises(ValidationError):
+            self.field.save(update_fields=["type"])
+
     def test_vocabulary_and_type_change_validates_values_once(self):
         """A save that changes the vocabulary and the type reads the values once."""
         field = self._create_field("dates", {"2020-01-01": "Jan"})

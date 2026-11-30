@@ -41,6 +41,9 @@ Fixed
   values instead of quadratically
 - Fix saving an annotation field whose new vocabulary or type its values
   reject: the change was saved although the save raised a validation error
+- Fix saving an annotation field with ``update_fields`` that leave out the
+  vocabulary or the type: the values were relabelled or revalidated with the
+  unsaved vocabulary or type
 - Return ``404`` instead of ``500`` from the observer ``subscribe``
   endpoint when the websocket of the session closes during the request and
   its disconnect handler deletes the new subscription
