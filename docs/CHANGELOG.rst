@@ -44,6 +44,9 @@ Fixed
 - Fix saving an annotation field with ``update_fields`` that leave out the
   vocabulary or the type: the values were relabelled or revalidated with the
   unsaved vocabulary or type
+- Reject an annotation field vocabulary that does not map values to labels
+  with a validation error; values of such a field failed with an
+  ``AttributeError``
 - Return ``404`` instead of ``500`` from the observer ``subscribe``
   endpoint when the websocket of the session closes during the request and
   its disconnect handler deletes the new subscription

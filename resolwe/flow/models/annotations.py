@@ -391,10 +391,10 @@ class AbstractAnnotationField(models.Model):
             vocabulary_saved and self.vocabulary != self._original_vocabulary
         )
         type_changed = type_saved and self.type != self._original_type
-        # The relabel looks the labels up in SQL, where a list vocabulary would
-        # match its elements and write NULL values.
+        # The labels are looked up by value, and the relabel in SQL would match
+        # the elements of a list vocabulary and write NULL values.
         if (
-            vocabulary_changed
+            vocabulary_saved
             and self.vocabulary is not None
             and not isinstance(self.vocabulary, dict)
         ):

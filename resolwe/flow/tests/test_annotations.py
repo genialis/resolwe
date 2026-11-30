@@ -480,7 +480,7 @@ class AnnotationFieldRelabelTest(TestCase):
         AnnotationValue.all_objects.filter(pk=self.values[3].pk).update(deleted=True)
         EntitySearchQueue.objects.all().delete()
 
-    def _create_field(self, name: str, vocabulary: dict | None) -> AnnotationField:
+    def _create_field(self, name: str, vocabulary: Any) -> AnnotationField:
         return AnnotationField.objects.create(
             name=name,
             label=name,
@@ -597,6 +597,15 @@ class AnnotationFieldRelabelTest(TestCase):
             ],
         )
         self.assertEqual(self._queued_entity_ids(), set())
+
+    def test_new_field_vocabulary_not_mapping(self):
+        """A new field with a vocabulary that is not a mapping is rejected."""
+        with self.assertRaisesMessage(
+            ValidationError, "The vocabulary of the field group.listed must map"
+        ):
+            self._create_field("listed", ["a", "b"])
+
+        self.assertFalse(AnnotationField.objects.filter(name="listed").exists())
 
     def test_rejected_vocabulary_not_saved(self):
         """A field change that its values reject is not saved."""
