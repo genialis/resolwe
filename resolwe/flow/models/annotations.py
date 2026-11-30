@@ -2,6 +2,7 @@
 
 import abc
 import datetime
+import json
 import operator
 import re
 from collections import defaultdict
@@ -22,7 +23,7 @@ from typing import (
 )
 
 from django.core.exceptions import ValidationError
-from django.db import models, transaction
+from django.db import connection, models, transaction
 from django.utils.text import slugify
 
 from resolwe.auditlog.auditmanager import AccessType, AuditManager
@@ -376,16 +377,45 @@ class AbstractAnnotationField(models.Model):
         """
         super().save(*args, **kwargs)
         if self.vocabulary != self._original_vocabulary:
-            updated_fields = []
-            for annotation_value_field in self.values.all():
-                annotation_value_field.recompute_label()
-                annotation_value_field.validate()
-                updated_fields.append(annotation_value_field)
-            AnnotationValue.all_objects.bulk_update(updated_fields, ["_value"])
+            # The relabel looks the labels up in SQL, where a list vocabulary
+            # would match its elements and write NULL values.
+            if self.vocabulary is not None and not isinstance(self.vocabulary, dict):
+                raise ValidationError(
+                    f"The vocabulary of the field {self.path} must map values to "
+                    "labels."
+                )
+            self.revalidate_values()
+            self._relabel_values()
             self._original_vocabulary = self.vocabulary
         if self.type != self._original_type:
             self.revalidate_values()
             self._original_type = self.type
+
+    def _relabel_values(self):
+        """Set the labels of the annotation values not marked deleted.
+
+        One set-based statement updates only the values whose label changes, so
+        its time grows linearly with the number of values; ``bulk_update`` would
+        build an expression over every value. The values must be validated
+        first: then every value is a key of the vocabulary, or there is no
+        vocabulary and every value is its own label. Every condition is on the
+        updated table, so PostgreSQL rechecks them on a row that a concurrent
+        transaction changed while this one waited for its lock.
+        """
+        table = AnnotationValue._meta.db_table
+        label = (
+            "COALESCE(%(vocabulary)s::jsonb -> (_value ->> 'value'), _value -> 'value')"
+        )
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"""
+                UPDATE {table}
+                SET _value = jsonb_set(_value, '{{label}}', {label})
+                WHERE field_id = %(field_id)s AND NOT deleted
+                    AND _value -> 'label' IS DISTINCT FROM {label}
+                """,
+                {"vocabulary": json.dumps(self.vocabulary), "field_id": self.pk},
+            )
 
     def revalidate_values(self):
         """Revalidate all annotation values.

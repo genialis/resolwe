@@ -1,4 +1,5 @@
 # pylint: disable=missing-docstring
+import re
 import threading
 import time
 from datetime import datetime
@@ -455,6 +456,274 @@ class AddAnnotationsConcurrencyTest(TransactionTestCase):
                 entity=self.entity, field=self.organ
             ).exists()
         )
+
+
+class AnnotationFieldRelabelTest(TestCase):
+    """Test relabelling annotation values when the field vocabulary changes."""
+
+    def setUp(self):
+        """Prepare a vocabulary field with values on several entities."""
+        super().setUp()
+        self.group = AnnotationGroup.objects.create(
+            name="group", label="Annotation group", sort_order=1
+        )
+        self.field = self._create_field("field", {"a": "A", "b": "B", "c": "C"})
+        self.entities = [
+            Entity.objects.create(name=f"E{index}", contributor=self.contributor)
+            for index in range(4)
+        ]
+        self.values = [
+            self._create_value(entity, self.field, value)
+            for entity, value in zip(self.entities, ["a", "b", "c", "a"])
+        ]
+        # The value of the last entity is deleted.
+        AnnotationValue.all_objects.filter(pk=self.values[3].pk).update(deleted=True)
+        EntitySearchQueue.objects.all().delete()
+
+    def _create_field(self, name: str, vocabulary: dict | None) -> AnnotationField:
+        return AnnotationField.objects.create(
+            name=name,
+            label=name,
+            type=AnnotationType.STRING.value,
+            sort_order=1,
+            group=self.group,
+            vocabulary=vocabulary,
+        )
+
+    def _create_value(
+        self, entity: Entity, field: AnnotationField, value: Any
+    ) -> AnnotationValue:
+        return AnnotationValue.objects.create(
+            entity=entity, field=field, value=value, contributor=self.contributor
+        )
+
+    def _labels(self) -> list[Any]:
+        return [
+            AnnotationValue.all_objects.get(pk=value.pk).label for value in self.values
+        ]
+
+    def _queued_entity_ids(self) -> set[int]:
+        return set(EntitySearchQueue.objects.values_list("entity_id", flat=True))
+
+    def _relabel_statements(self, field: AnnotationField) -> list[str]:
+        """Relabel the field and return its updates of values, digits masked."""
+        field.vocabulary = {"a": "A2"}
+        with CaptureQueriesContext(connection) as context:
+            field.save()
+        return [
+            re.sub(r"\d+", "N", query["sql"])
+            for query in context.captured_queries
+            if re.search(r'\bUPDATE\s+"?flow_annotationvalue\b', query["sql"], re.I)
+        ]
+
+    def test_relabel_statements_independent_of_value_count(self):
+        """The relabel must not build an expression over every value."""
+        small_field = self._create_field("small", {"a": "A"})
+        large_field = self._create_field("large", {"a": "A"})
+        self._create_value(self.entities[0], small_field, "a")
+        for entity in self.entities[:3]:
+            self._create_value(entity, large_field, "a")
+        for index in range(7):
+            entity = Entity.objects.create(
+                name=f"Large {index}", contributor=self.contributor
+            )
+            self._create_value(entity, large_field, "a")
+
+        small_statements = self._relabel_statements(small_field)
+        large_statements = self._relabel_statements(large_field)
+
+        self.assertEqual(len(small_statements), 1)
+        self.assertEqual(large_statements, small_statements)
+        self.assertEqual(
+            set(
+                AnnotationValue.objects.filter(field=large_field).values_list(
+                    "_value__label", flat=True
+                )
+            ),
+            {"A2"},
+        )
+
+    def test_relabel_several_terms(self):
+        """Changed terms are relabelled and only their entities are queued."""
+        self.field.vocabulary = {"a": "A2", "b": "B2", "c": "C", "d": "D"}
+        self.field.save()
+
+        # The label of the deleted value is kept.
+        self.assertEqual(self._labels(), ["A2", "B2", "C", "A"])
+        self.assertEqual(
+            self._queued_entity_ids(), {self.entities[0].pk, self.entities[1].pk}
+        )
+
+    def test_relabel_vocabulary_removed(self):
+        """Without a vocabulary the labels are the values."""
+        self.field.vocabulary = None
+        self.field.save()
+
+        self.assertEqual(self._labels(), ["a", "b", "c", "A"])
+        self.assertEqual(
+            self._queued_entity_ids(), {entity.pk for entity in self.entities[:3]}
+        )
+
+    def test_relabel_term_removed_from_vocabulary(self):
+        """A vocabulary without a used term is rejected and labels are kept."""
+        self.field.vocabulary = {"a": "A2", "b": "B2"}
+        with self.assertRaisesMessage(
+            ValidationError,
+            str(["The value 'c' is not valid for the field group.field."]),
+        ):
+            self.field.save()
+
+        self.assertEqual(self._labels(), ["A", "B", "C", "A"])
+        self.assertEqual(self._queued_entity_ids(), set())
+
+    def test_relabel_vocabulary_not_mapping(self):
+        """A vocabulary that does not map values to labels is rejected."""
+        self.field.vocabulary = ["a", "b", "c"]
+        with self.assertRaisesMessage(
+            ValidationError, "The vocabulary of the field group.field must map"
+        ):
+            self.field.save()
+
+        self.assertEqual(
+            [
+                AnnotationValue.all_objects.get(pk=value.pk)._value
+                for value in self.values
+            ],
+            [
+                {"value": "a", "label": "A"},
+                {"value": "b", "label": "B"},
+                {"value": "c", "label": "C"},
+                {"value": "a", "label": "A"},
+            ],
+        )
+        self.assertEqual(self._queued_entity_ids(), set())
+
+    def test_relabel_non_string_value_is_its_own_label(self):
+        """Without a vocabulary a number is its own label and stays a number."""
+        field = AnnotationField.objects.create(
+            name="number",
+            label="number",
+            type=AnnotationType.INTEGER.value,
+            sort_order=1,
+            group=self.group,
+        )
+        value = self._create_value(self.entities[0], field, 5)
+        # A label written under a vocabulary the field had before, without
+        # validation.
+        AnnotationField._base_manager.filter(pk=field.pk).update(
+            vocabulary={"5": "five"}
+        )
+        AnnotationValue.all_objects.filter(pk=value.pk).update(
+            _value={"value": 5, "label": "five"}
+        )
+        field = AnnotationField.objects.get(pk=field.pk)
+        field.vocabulary = None
+        field.save()
+
+        self.assertEqual(
+            AnnotationValue.all_objects.get(pk=value.pk)._value,
+            {"value": 5, "label": 5},
+        )
+
+    def test_relabel_term_of_deleted_value_removed(self):
+        """A term used only by deleted values can be removed."""
+        AnnotationValue.all_objects.filter(pk=self.values[0].pk).update(deleted=True)
+        EntitySearchQueue.objects.all().delete()
+        self.field.vocabulary = {"b": "B2", "c": "C"}
+        self.field.save()
+
+        self.assertEqual(self._labels(), ["A", "B2", "C", "A"])
+        self.assertEqual(self._queued_entity_ids(), {self.entities[1].pk})
+
+
+class AnnotationFieldRelabelConcurrencyTest(TransactionTestCase):
+    """Test relabelling values that a concurrent transaction changes."""
+
+    def setUp(self):
+        super().setUp()
+        group = AnnotationGroup.objects.create(
+            name="group", label="Annotation group", sort_order=1
+        )
+        self.field = AnnotationField.objects.create(
+            name="field",
+            label="field",
+            type=AnnotationType.STRING.value,
+            sort_order=1,
+            group=group,
+            vocabulary={"a": "A"},
+        )
+        entity = Entity.objects.create(name="Entity", contributor=self.contributor)
+        self.value = AnnotationValue.objects.create(
+            entity=entity, field=self.field, value="a", contributor=self.contributor
+        )
+
+    def _wait_for_lock_wait(self, pid: int):
+        """Wait until the connection with the given backend pid waits for a lock."""
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s",
+                    [pid],
+                )
+                if cursor.fetchone()[0] == "Lock":
+                    return
+            time.sleep(0.05)
+        self.fail("The connection does not wait for a lock.")
+
+    def test_relabel_waiting_for_concurrent_delete_skips_deleted_value(self):
+        deleted = threading.Event()
+        release = threading.Event()
+        relabel_started = threading.Event()
+        relabel_pid = []
+        errors = []
+
+        def delete():
+            try:
+                with transaction.atomic():
+                    AnnotationValue.all_objects.filter(pk=self.value.pk).update(
+                        deleted=True
+                    )
+                    deleted.set()
+                    release.wait(timeout=10)
+            except Exception as error:
+                errors.append(error)
+            finally:
+                connection.close()
+
+        def relabel():
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    relabel_pid.append(cursor.fetchone()[0])
+                relabel_started.set()
+                field = AnnotationField.objects.get(pk=self.field.pk)
+                field.vocabulary = {"a": "A2"}
+                field.save()
+            except Exception as error:
+                errors.append(error)
+            finally:
+                connection.close()
+
+        delete_thread = threading.Thread(target=delete)
+        relabel_thread = threading.Thread(target=relabel)
+        delete_thread.start()
+        try:
+            self.assertTrue(deleted.wait(timeout=10))
+            relabel_thread.start()
+            self.assertTrue(relabel_started.wait(timeout=10))
+            # The relabel waits for the lock on the value that the delete holds.
+            self._wait_for_lock_wait(relabel_pid[0])
+        finally:
+            release.set()
+            delete_thread.join()
+            if relabel_thread.ident is not None:
+                relabel_thread.join()
+
+        self.assertEqual(errors, [])
+        # The value was deleted before the relabel could change it, so the history
+        # keeps the label it had.
+        self.assertEqual(AnnotationValue.all_objects.get(pk=self.value.pk).label, "A")
 
 
 class FilterAnnotations(TestCase):
