@@ -2,7 +2,6 @@
 
 import logging
 import time
-from itertools import batched
 from typing import Any, List, Optional, Union
 
 from django.contrib.contenttypes.models import ContentType
@@ -367,38 +366,44 @@ class Entity(PermissionObject, BaseCollection):
     ):
         """Update annotations with the given values.
 
-        When annotation value is set no None the existing value is deleted.
+        When annotation value is set to None the existing value is deleted.
 
-        :attr annotations: the dictionary with annotation values. Keys are annotation
-            paths.
+        :param annotations: the dictionary with annotation values. Keys are
+            annotation paths.
+        :param update: when False, also delete the values of the fields that are
+            not in ``annotations``.
         """
-        # The annotations are processed in batches to avoid creating too complex
-        # queries. The BATCH_SIZE determines the size of the batch.
-        BATCH_SIZE = 1000
         field_map = {
             field_path: AnnotationField.field_from_path(field_path)
             for field_path in set(annotations.keys())
         }
-        annotations = AnnotationValue.objects.add_annotations(
+        values = {
+            field_map[field_path]: value for field_path, value in annotations.items()
+        }
+        # The values of the other fields, of any field version, are deleted by
+        # add_annotations, which locks all the values in the same order as
+        # concurrent writers. A first value of another field that a concurrent
+        # writer commits after the fields are read here is not deleted.
+        if not update:
+            for field in (
+                AnnotationField.all_objects.filter(
+                    values__entity=self, values__deleted=False
+                )
+                .exclude(pk__in=[field.pk for field in values])
+                .distinct()
+            ):
+                values[field] = None
+        AnnotationValue.objects.add_annotations(
             [
                 {
-                    "field": field_map[field_path],
+                    "field": field,
                     "entity": self,
                     "contributor": contributor,
                     "value": value,
                 }
-                for field_path, value in annotations.items()
+                for field, value in values.items()
             ]
         )
-        # Old existing annotations must be deleted.
-        if not update:
-            created_entity_value_ids = {
-                annotation.pk for annotation in annotations if not annotation.deleted
-            }
-            for pk_batch in batched(created_entity_value_ids, BATCH_SIZE):
-                AnnotationValue.objects.filter(entity=self).exclude(
-                    pk__in=created_entity_value_ids
-                ).update(deleted=True)
 
 
 class EntitySearchQueue(models.Model):

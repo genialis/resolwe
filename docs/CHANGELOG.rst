@@ -54,6 +54,10 @@ Fixed
   missing or denied S3 object; remove the partial object before the retry;
   stop the other workers on a failure and name the failed object in the
   error
+- Fix ``Entity.update_annotations`` with ``update=False``: it deleted the
+  values that the call left unchanged, and deleted nothing when the call
+  created no new value. It now deletes exactly the values of the fields that
+  are not given
 Changed
 -------
 - **BACKWARD INCOMPATIBLE:** ``Process.error`` in Python processes stops the

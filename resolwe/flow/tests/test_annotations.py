@@ -290,6 +290,61 @@ class AddAnnotationsTest(TestCase):
         self.assertFalse(AnnotationValue.all_objects.filter(deleted=True).exists())
         self.assertFalse(EntitySearchQueue.objects.exists())
 
+    def test_update_annotations_without_update_deletes_only_values_not_given(self):
+        self.entities[0].update_annotations(
+            {"biospecimen.age": 50}, self.contributor, update=False
+        )
+
+        live_values = self._live_values()
+        self.assertNotIn((0, "organ"), live_values)
+        self.assertEqual(live_values[(0, "age")], 50)
+        # The unchanged value is kept, not rewritten.
+        self.assertEqual(
+            AnnotationValue.objects.get(entity=self.entities[0], field=self.age).pk,
+            self.initial_ids[(0, "age")],
+        )
+        self.assertEqual(
+            {key: value for key, value in live_values.items() if key[0] != 0},
+            {
+                (1, "organ"): "kidney",
+                (1, "age"): 60,
+                (2, "organ"): "liver",
+                (3, "organ"): "skin",
+            },
+        )
+        self.assertEqual(self._queued_entities(), {0})
+
+    def test_update_annotations_without_update_deletes_values_of_older_field_versions(
+        self,
+    ):
+        organ_v1 = AnnotationField.objects.create(
+            name="organ",
+            label="Organ",
+            type=AnnotationType.STRING.value,
+            sort_order=1,
+            group=self.organ.group,
+            version="1.0.0",
+        )
+        AnnotationValue.objects.create(
+            entity=self.entities[0],
+            field=organ_v1,
+            value="lung",
+            contributor=self.contributor,
+        )
+
+        self.entities[0].update_annotations(
+            {"biospecimen.age": 50}, self.contributor, update=False
+        )
+
+        self.assertEqual(
+            list(
+                AnnotationValue.objects.filter(entity=self.entities[0]).values_list(
+                    "pk", flat=True
+                )
+            ),
+            [self.initial_ids[(0, "age")]],
+        )
+
     def test_new_values_with_colliding_slugs_get_distinct_slugs(self):
         # The entity slug is so long that the field group and field names are cut
         # off the slugs of its annotation values.
