@@ -17,6 +17,10 @@ Added
   seconds (default ``5``, ``None`` disables it). Writers of annotation
   values only queue the entities, so they do not lock entity rows for
   update
+- Report the backlog of the entity search queue in the listener metrics
+  every 30 seconds: ``resolwe_listener_entity_search_queue_length`` is the
+  number of queued rows and ``resolwe_listener_entity_search_queue_age`` the
+  age of the oldest one in seconds, ``0`` when the queue is empty
 
 Fixed
 -----

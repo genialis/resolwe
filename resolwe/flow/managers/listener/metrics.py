@@ -106,6 +106,32 @@ class MetricsEventReporter(MessageProcessingCallback):
             unit="miliseconds",
             description="Time messages spent in the transfer.",
         )
+        self._entity_search_queue_length = meter.create_gauge(
+            name=f"{self.metrics_prefix}_entity_search_queue_length",
+            description="Number of rows in the entity search queue.",
+        )
+        self._entity_search_queue_age = meter.create_gauge(
+            name=f"{self.metrics_prefix}_entity_search_queue_age",
+            unit="seconds",
+            description="Age of the oldest row in the entity search queue.",
+        )
+
+    @property
+    def enabled(self) -> bool:
+        """Return whether the metrics are reported."""
+        return self._enabled
+
+    def report_entity_search_queue(self, length: int, age: float):
+        """Report the backlog of the entity search queue.
+
+        :param length: the number of rows in the queue.
+        :param age: the age of the oldest row in seconds, 0 when the queue is empty.
+        """
+        if not self._enabled:
+            return
+        attributes = {"pod": self._hostname}
+        self._entity_search_queue_length.set(length, attributes)
+        self._entity_search_queue_age.set(age, attributes)
 
     def _counter_changed(
         self, counter: metrics.UpDownCounter, value: int, attributes: dict

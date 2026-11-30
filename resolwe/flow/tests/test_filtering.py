@@ -4,7 +4,7 @@ import datetime
 import importlib
 import threading
 from types import SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
@@ -19,7 +19,10 @@ from django.utils.timezone import get_current_timezone
 from rest_framework import status
 from rest_framework.test import APIClient, APIRequestFactory, force_authenticate
 
-from resolwe.flow.managers.listener.listener import ListenerProtocol
+from resolwe.flow.managers.listener.listener import (
+    ExecutorListener,
+    ListenerProtocol,
+)
 from resolwe.flow.models import (
     AnnotationField,
     Collection,
@@ -36,7 +39,10 @@ from resolwe.flow.models.annotations import (
     AnnotationType,
     AnnotationValue,
 )
-from resolwe.flow.models.entity import rebuild_entity_search
+from resolwe.flow.models.entity import (
+    entity_search_queue_backlog,
+    rebuild_entity_search,
+)
 from resolwe.flow.views import (
     CollectionViewSet,
     DataViewSet,
@@ -2113,6 +2119,28 @@ class UserSearchTriggerMigrationTest(UserSearchTriggerMixin, TransactionTestCase
         self.assertEqual(self._row_versions(), versions)
 
 
+class EntitySearchQueueBacklogTest(TestCase):
+    def test_empty_queue_has_no_backlog(self):
+        self.assertEqual(entity_search_queue_backlog(), (0, 0.0))
+
+    def test_backlog_counts_rows_and_ages_oldest(self):
+        for entity_id in (1, 2, 2):
+            EntitySearchQueue.objects.create(entity_id=entity_id)
+        with connection.cursor() as cursor:
+            # The transaction time, which now() returns throughout the test.
+            cursor.execute("SELECT now()")
+            db_now = cursor.fetchone()[0]
+        oldest, *others = EntitySearchQueue.objects.order_by("id")
+        EntitySearchQueue.objects.filter(pk=oldest.pk).update(
+            created=db_now - datetime.timedelta(seconds=90)
+        )
+        EntitySearchQueue.objects.filter(pk__in=[row.pk for row in others]).update(
+            created=db_now - datetime.timedelta(seconds=30)
+        )
+
+        self.assertEqual(entity_search_queue_backlog(), (3, 90.0))
+
+
 class EntitySearchTaskTest(SimpleTestCase):
     @patch("resolwe.flow.managers.listener.listener.logger")
     @patch("resolwe.flow.managers.listener.listener.rebuild_entity_search")
@@ -2128,3 +2156,92 @@ class EntitySearchTaskTest(SimpleTestCase):
             logger.exception.call_args_list,
             [call("Error rebuilding the entity search vectors.")],
         )
+
+    @patch("resolwe.flow.managers.listener.listener.logger")
+    @patch("resolwe.flow.managers.listener.listener.metrics_reporter")
+    @patch("resolwe.flow.managers.listener.listener.entity_search_queue_backlog")
+    def test_reports_queue_backlog_periodically_after_errors(
+        self, backlog, reporter, logger
+    ):
+        # The cancellation stops the loop after the third read.
+        backlog.side_effect = [
+            RuntimeError("error"),
+            (3, 90.0),
+            asyncio.CancelledError(),
+        ]
+
+        with self.assertRaises(asyncio.CancelledError):
+            async_to_sync(ListenerProtocol.entity_search_queue_metrics_task)(
+                None, interval=0
+            )
+
+        self.assertEqual(backlog.call_count, 3)
+        self.assertEqual(
+            reporter.report_entity_search_queue.call_args_list, [call(3, 90.0)]
+        )
+        self.assertEqual(
+            logger.exception.call_args_list,
+            [call("Error reading the entity search queue backlog.")],
+        )
+
+
+class EntitySearchQueueMetricsStartupTest(SimpleTestCase):
+    def _enter_and_exit_listener(self, metrics_enabled: bool):
+        """Enter and exit a listener and return its protocol and metrics task state.
+
+        The protocol tasks run until they are cancelled. The state is whether the
+        metrics task is cancelled once the listener exits, or None when the task
+        was not started. It is read before :func:`asyncio.run` cancels the tasks
+        that are left.
+        """
+
+        async def run_until_cancelled(*args):
+            await asyncio.Event().wait()
+
+        protocol = MagicMock(
+            heartbeat_task=AsyncMock(side_effect=run_until_cancelled),
+            entity_search_queue_metrics_task=AsyncMock(side_effect=run_until_cancelled),
+        )
+        # Patch only this instance. The test runner keeps the module listener
+        # running in another thread of this process, and a patch on the class
+        # would replace its protocol and methods too.
+        listener = ExecutorListener()
+        listener._listener_protocol = protocol
+
+        async def enter_and_exit():
+            async with listener:
+                # Let the started tasks run up to their first await.
+                await asyncio.sleep(0)
+            metrics_task = listener._entity_search_metrics_future
+            if metrics_task is None:
+                return None
+            # Let the cancellation reach the task.
+            await asyncio.sleep(0)
+            return metrics_task.cancelled()
+
+        with (
+            patch.object(listener, "run", AsyncMock()),
+            patch.object(listener, "channels_listener", AsyncMock()),
+            patch(
+                "resolwe.flow.managers.listener.listener.metrics_reporter"
+            ) as reporter,
+        ):
+            reporter.enabled = metrics_enabled
+            metrics_cancelled = asyncio.run(enter_and_exit())
+        return protocol, metrics_cancelled
+
+    def test_listener_reports_backlog_when_metrics_enabled(self):
+        protocol, metrics_cancelled = self._enter_and_exit_listener(
+            metrics_enabled=True
+        )
+
+        protocol.entity_search_queue_metrics_task.assert_awaited_once_with(30.0)
+        self.assertIs(metrics_cancelled, True)
+
+    def test_listener_does_not_report_backlog_when_metrics_disabled(self):
+        protocol, metrics_cancelled = self._enter_and_exit_listener(
+            metrics_enabled=False
+        )
+
+        protocol.entity_search_queue_metrics_task.assert_not_called()
+        self.assertIsNone(metrics_cancelled)

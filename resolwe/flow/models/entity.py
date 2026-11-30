@@ -493,6 +493,34 @@ def rebuild_entity_search(batch_size: int = 500, time_budget: float = 20.0) -> i
     return rebuilt
 
 
+def entity_search_queue_backlog() -> tuple[int, float]:
+    """Return the length of the entity search queue and the age of its oldest row.
+
+    The age is read from the row with the lowest id, the next one
+    :func:`rebuild_entity_search` claims, through the primary key index. Since
+    ``created`` is the start time of the transaction that queued the row, the age
+    can be lower than ``now() - min(created)`` by at most the duration of a
+    writing transaction. An index on ``created`` would not be faster, because
+    after a rebuild drains the head of the queue both indexes start with the same
+    dead entries, and it would add an index write to every queued row. An entity
+    that the rebuild skips because it is locked is queued again as a new row, so
+    it shows up in the length but not in the age.
+
+    :return: the number of queued rows and the age of the oldest one in seconds,
+        0 when the queue is empty.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute("""
+            SELECT
+                (SELECT count(*) FROM flow_entitysearchqueue),
+                coalesce(extract(epoch FROM now() - (
+                    SELECT created FROM flow_entitysearchqueue ORDER BY id LIMIT 1
+                )), 0)
+            """)
+        length, age = cursor.fetchone()
+    return length, float(age)
+
+
 class RelationType(models.Model):
     """Model for storing relation types."""
 

@@ -45,11 +45,17 @@ from resolwe.flow.executors.socket_utils import (
 )
 from resolwe.flow.executors.zeromq_utils import ZMQCommunicator
 from resolwe.flow.managers import consumer
-from resolwe.flow.managers.listener.metrics import metrics_reporter
+from resolwe.flow.managers.listener.metrics import (
+    METRICS_EXPORT_INTERVAL,
+    metrics_reporter,
+)
 from resolwe.flow.managers.protocol import WorkerProtocol
 from resolwe.flow.managers.state import LISTENER_CONTROL_CHANNEL  # noqa: F401
 from resolwe.flow.models import Data, Storage, Worker
-from resolwe.flow.models.entity import rebuild_entity_search
+from resolwe.flow.models.entity import (
+    entity_search_queue_backlog,
+    rebuild_entity_search,
+)
 from resolwe.flow.utils import iterate_schema
 from resolwe.storage.models import AccessLog
 from resolwe.test.utils import ignore_in_tests, is_testing
@@ -915,6 +921,24 @@ class ListenerProtocol(BaseProtocol):
                 logger.exception("Error rebuilding the entity search vectors.")
             await asyncio.sleep(interval)
 
+    async def entity_search_queue_metrics_task(self, interval: float):
+        """Periodically report the backlog of the entity search queue.
+
+        The backlog is reported also when the rebuilds are disabled, so a queue that
+        nobody drains shows up in the metrics. This task must be cancelled to stop.
+
+        :attr interval: how many seconds to wait between two consecutive reports.
+        """
+        while True:
+            try:
+                length, age = await database_sync_to_async(
+                    entity_search_queue_backlog, thread_sensitive=False
+                )()
+                metrics_reporter.report_entity_search_queue(length, age)
+            except Exception:
+                logger.exception("Error reading the entity search queue backlog.")
+            await asyncio.sleep(interval)
+
     async def check_workers(self):
         """Check all workers and possibly mark them as stalled."""
 
@@ -1214,6 +1238,7 @@ class ExecutorListener:
         self._communicating_future: Optional[asyncio.Future] = None
         self._heartbeat_future: Optional[asyncio.Future] = None
         self._entity_search_future: Optional[asyncio.Future] = None
+        self._entity_search_metrics_future: Optional[asyncio.Future] = None
 
     @property
     def should_stop(self):
@@ -1287,6 +1312,13 @@ class ExecutorListener:
             self._entity_search_future = asyncio.ensure_future(
                 self.listener_protocol.entity_search_task(entity_search_interval)
             )
+        self._entity_search_metrics_future = None
+        if metrics_reporter.enabled:
+            self._entity_search_metrics_future = asyncio.ensure_future(
+                self.listener_protocol.entity_search_queue_metrics_task(
+                    METRICS_EXPORT_INTERVAL / 1000
+                )
+            )
         return self
 
     async def __aexit__(self, typ, value, trace):
@@ -1304,6 +1336,8 @@ class ExecutorListener:
         self._heartbeat_future.cancel()
         if self._entity_search_future is not None:
             self._entity_search_future.cancel()
+        if self._entity_search_metrics_future is not None:
+            self._entity_search_metrics_future.cancel()
         self.terminate()
         logger.debug("Awaiting runner future.")
         await asyncio.gather(self._runner_future)
