@@ -369,27 +369,34 @@ class AbstractAnnotationField(models.Model):
             raise ValidationError(f"Field '{path}' does not exist.")
         return field
 
+    @transaction.atomic
     def save(self, *args, **kwargs):
-        """Recompute the labels for annotation values if vocabulary changes.
+        """Save the field and revalidate and relabel its values when needed.
 
-        :raises ValidationError: when vocabulary changes so that annotation values are no
-            longer valid.
+        The values are validated when the vocabulary or the type changes and
+        relabelled when the vocabulary changes. A rejected change is not saved.
+
+        :raises ValidationError: when the vocabulary does not map values to labels
+            or the annotation values are not valid for the changed field.
         """
         super().save(*args, **kwargs)
-        if self.vocabulary != self._original_vocabulary:
-            # The relabel looks the labels up in SQL, where a list vocabulary
-            # would match its elements and write NULL values.
-            if self.vocabulary is not None and not isinstance(self.vocabulary, dict):
-                raise ValidationError(
-                    f"The vocabulary of the field {self.path} must map values to "
-                    "labels."
-                )
+        vocabulary_changed = self.vocabulary != self._original_vocabulary
+        # The relabel looks the labels up in SQL, where a list vocabulary would
+        # match its elements and write NULL values.
+        if (
+            vocabulary_changed
+            and self.vocabulary is not None
+            and not isinstance(self.vocabulary, dict)
+        ):
+            raise ValidationError(
+                f"The vocabulary of the field {self.path} must map values to labels."
+            )
+        if vocabulary_changed or self.type != self._original_type:
             self.revalidate_values()
+        if vocabulary_changed:
             self._relabel_values()
-            self._original_vocabulary = self.vocabulary
-        if self.type != self._original_type:
-            self.revalidate_values()
-            self._original_type = self.type
+        self._original_vocabulary = self.vocabulary
+        self._original_type = self.type
 
     def _relabel_values(self):
         """Set the labels of the annotation values not marked deleted.

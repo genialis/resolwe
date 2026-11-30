@@ -598,6 +598,47 @@ class AnnotationFieldRelabelTest(TestCase):
         )
         self.assertEqual(self._queued_entity_ids(), set())
 
+    def test_rejected_vocabulary_not_saved(self):
+        """A field change that its values reject is not saved."""
+        self.field.label = "New label"
+        self.field.vocabulary = {"a": "A2", "b": "B2"}
+        with self.assertRaises(ValidationError):
+            self.field.save()
+
+        self.field.refresh_from_db()
+        self.assertEqual(self.field.label, "field")
+        self.assertEqual(self.field.vocabulary, {"a": "A", "b": "B", "c": "C"})
+
+    def test_rejected_type_not_saved(self):
+        """A type that the values reject is not saved with the new vocabulary."""
+        self.field.vocabulary = {"a": "A2", "b": "B2", "c": "C2"}
+        self.field.type = AnnotationType.INTEGER.value
+        with self.assertRaises(ValidationError):
+            self.field.save()
+
+        self.assertEqual(self._labels(), ["A", "B", "C", "A"])
+        self.field.refresh_from_db()
+        self.assertEqual(self.field.type, AnnotationType.STRING.value)
+        self.assertEqual(self.field.vocabulary, {"a": "A", "b": "B", "c": "C"})
+
+    def test_vocabulary_and_type_change_validates_values_once(self):
+        """A save that changes the vocabulary and the type reads the values once."""
+        field = self._create_field("dates", {"2020-01-01": "Jan"})
+        value = self._create_value(self.entities[0], field, "2020-01-01")
+        field.vocabulary = {"2020-01-01": "January"}
+        field.type = AnnotationType.DATE.value
+        with CaptureQueriesContext(connection) as context:
+            field.save()
+
+        # The values are read through a server-side cursor (DECLARE ... SELECT).
+        value_reads = [
+            query["sql"]
+            for query in context.captured_queries
+            if 'FROM "flow_annotationvalue"' in query["sql"]
+        ]
+        self.assertEqual(len(value_reads), 1)
+        self.assertEqual(AnnotationValue.objects.get(pk=value.pk).label, "January")
+
     def test_relabel_non_string_value_is_its_own_label(self):
         """Without a vocabulary a number is its own label and stays a number."""
         field = AnnotationField.objects.create(

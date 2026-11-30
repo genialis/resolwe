@@ -39,6 +39,8 @@ Fixed
   for fields with many values: one statement relabels only the values
   whose label changes, and its time grows linearly with the number of
   values instead of quadratically
+- Fix saving an annotation field whose new vocabulary or type its values
+  reject: the change was saved although the save raised a validation error
 - Return ``404`` instead of ``500`` from the observer ``subscribe``
   endpoint when the websocket of the session closes during the request and
   its disconnect handler deletes the new subscription
