@@ -1,16 +1,25 @@
 # pylint: disable=missing-docstring
+import threading
+import time
 from datetime import datetime
 from typing import Any, Sequence
 
 from django.core.exceptions import ValidationError
+from django.db import connection, transaction
 from django.db.models import ProtectedError
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils.timezone import now
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.test import APIClient, APIRequestFactory, force_authenticate
 
-from resolwe.flow.models import AnnotationField, Collection, Entity
+from resolwe.flow.models import (
+    AnnotationField,
+    Collection,
+    Entity,
+    EntitySearchQueue,
+)
 from resolwe.flow.models.annotations import (
     AnnotationGroup,
     AnnotationPreset,
@@ -28,7 +37,7 @@ from resolwe.flow.views import (
     EntityViewSet,
 )
 from resolwe.permissions.models import Permission, get_anonymous_user
-from resolwe.test import TestCase
+from resolwe.test import TestCase, TransactionTestCase
 
 factory = APIRequestFactory()
 
@@ -75,6 +84,322 @@ class AnnotationValueTest(TestCase):
             self.field.delete()
         self.value.delete()
         self.field.delete()
+
+
+class AddAnnotationsTest(TestCase):
+    """Test writing annotation values of several entities at once."""
+
+    def setUp(self):
+        super().setUp()
+        self.collection = Collection.objects.create(
+            name="Collection", contributor=self.contributor
+        )
+        self.collection.set_permission(Permission.EDIT, self.contributor)
+        self.entities = [
+            Entity.objects.create(
+                name=f"Entity {index}",
+                contributor=self.contributor,
+                collection=self.collection,
+            )
+            for index in range(4)
+        ]
+        group = AnnotationGroup.objects.create(
+            name="biospecimen", label="Biospecimen", sort_order=1
+        )
+        self.organ = AnnotationField.objects.create(
+            name="organ",
+            label="Organ",
+            type=AnnotationType.STRING.value,
+            sort_order=1,
+            group=group,
+        )
+        self.age = AnnotationField.objects.create(
+            name="age",
+            label="Age",
+            type=AnnotationType.INTEGER.value,
+            sort_order=2,
+            group=group,
+        )
+        initial = [
+            (0, self.organ, "pancreas"),
+            (0, self.age, 50),
+            (1, self.organ, "kidney"),
+            (1, self.age, 60),
+            (2, self.organ, "liver"),
+            (3, self.organ, "skin"),
+        ]
+        self.initial_ids = {}
+        for index, field, value in initial:
+            annotation_value = AnnotationValue.objects.create(
+                entity=self.entities[index],
+                field=field,
+                value=value,
+                contributor=self.contributor,
+            )
+            self.initial_ids[(index, field.name)] = annotation_value.pk
+        EntitySearchQueue.objects.all().delete()
+
+    def _live_values(self) -> dict[tuple[int, str], Any]:
+        """Return the live values by entity index and field name."""
+        index = {entity.pk: i for i, entity in enumerate(self.entities)}
+        return {
+            (index[value.entity_id], value.field.name): value.value
+            for value in AnnotationValue.objects.filter(entity__in=self.entities)
+        }
+
+    def _queued_entities(self) -> set[int]:
+        """Return the indices of the entities queued for a search rebuild."""
+        index = {entity.pk: i for i, entity in enumerate(self.entities)}
+        return {
+            index[entity_id]
+            for entity_id in EntitySearchQueue.objects.values_list(
+                "entity_id", flat=True
+            )
+        }
+
+    def test_list_post_replaces_and_deletes_values_of_several_entities(self):
+        client = APIClient()
+        client.force_authenticate(self.contributor)
+        # The entities are not listed in the order of their ids.
+        payload = [
+            (1, self.organ, "lung"),  # replaced
+            (0, self.organ, None),  # deleted
+            (1, self.age, 60),  # unchanged
+            (3, self.organ, "skin"),  # unchanged
+            (0, self.age, 51),  # replaced
+            (2, self.age, 70),  # new
+        ]
+        response = client.post(
+            reverse("resolwe-api:annotationvalue-list"),
+            [
+                {"entity": self.entities[index].pk, "field": field.pk, "value": value}
+                for index, field, value in payload
+            ],
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        # The response holds the created values in the order of the request.
+        self.assertEqual(
+            [(item["entity"], item["field"], item["value"]) for item in response.data],
+            [
+                (self.entities[1].pk, self.organ.pk, "lung"),
+                (self.entities[0].pk, self.age.pk, 51),
+                (self.entities[2].pk, self.age.pk, 70),
+            ],
+        )
+        self.assertEqual(
+            self._live_values(),
+            {
+                (0, "age"): 51,
+                (1, "organ"): "lung",
+                (1, "age"): 60,
+                (2, "organ"): "liver",
+                (2, "age"): 70,
+                (3, "organ"): "skin",
+            },
+        )
+        # Replaced and deleted values stay in the history, unchanged values are
+        # not written again.
+        replaced = [(0, "organ"), (0, "age"), (1, "organ")]
+        self.assertCountEqual(
+            AnnotationValue.all_objects.filter(deleted=True).values_list(
+                "pk", flat=True
+            ),
+            [self.initial_ids[key] for key in replaced],
+        )
+        for key in [(1, "age"), (2, "organ"), (3, "organ")]:
+            self.assertFalse(
+                AnnotationValue.all_objects.get(pk=self.initial_ids[key]).deleted
+            )
+        # Every entity with a changed value is queued, the unchanged one is not.
+        self.assertEqual(self._queued_entities(), {0, 1, 2})
+
+    def test_add_annotations_writes_each_batch_set_based(self):
+        annotations = [
+            (2, self.organ, "brain"),
+            (0, self.organ, "lung"),
+            (1, self.organ, None),
+            (0, self.age, 51),
+        ]
+        with CaptureQueriesContext(connection) as context:
+            created = AnnotationValue.objects.add_annotations(
+                [
+                    {
+                        "entity": self.entities[index],
+                        "field": field,
+                        "contributor": self.contributor,
+                        "value": value,
+                    }
+                    for index, field, value in annotations
+                ]
+            )
+
+        self.assertEqual(
+            [(value.entity, value.field, value.value) for value in created],
+            [
+                (self.entities[2], self.organ, "brain"),
+                (self.entities[0], self.organ, "lung"),
+                (self.entities[0], self.age, 51),
+            ],
+        )
+        self.assertTrue(all(value.pk for value in created))
+        statements = [query["sql"] for query in context.captured_queries]
+        # One UPDATE marks the replaced and deleted values, one INSERT creates.
+        writes = [
+            sql
+            for sql in statements
+            if sql.startswith(
+                ('INSERT INTO "flow_annotationvalue"', 'UPDATE "flow_annotationvalue"')
+            )
+        ]
+        self.assertEqual(len(writes), 2, writes)
+        # The live values are locked in the order of entity and field ids.
+        locking = [sql for sql in statements if "FOR NO KEY UPDATE" in sql]
+        self.assertEqual(len(locking), 1, statements)
+        self.assertIn(
+            'ORDER BY "flow_annotationvalue"."entity_id" ASC, '
+            '"flow_annotationvalue"."field_id" ASC',
+            locking[0],
+        )
+        self.assertEqual(self._queued_entities(), {0, 1, 2})
+
+    def test_invalid_value_writes_nothing(self):
+        client = APIClient()
+        client.force_authenticate(self.contributor)
+        response = client.post(
+            reverse("resolwe-api:annotationvalue-list"),
+            [
+                {
+                    "entity": self.entities[0].pk,
+                    "field": self.organ.pk,
+                    "value": "lung",
+                },
+                {"entity": self.entities[1].pk, "field": self.age.pk, "value": "old"},
+            ],
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            response.data["error"],
+            ["The value 'old' is not of the expected type 'int'."],
+        )
+        self.assertEqual(self._live_values()[(0, "organ")], "pancreas")
+        self.assertEqual(self._live_values()[(1, "age")], 60)
+        self.assertFalse(AnnotationValue.all_objects.filter(deleted=True).exists())
+        self.assertFalse(EntitySearchQueue.objects.exists())
+
+    def test_new_values_with_colliding_slugs_get_distinct_slugs(self):
+        # The entity slug is so long that the field group and field names are cut
+        # off the slugs of its annotation values.
+        entity = Entity.objects.create(
+            name="x" * 120, contributor=self.contributor, collection=self.collection
+        )
+
+        entity.update_annotations(
+            {"biospecimen.organ": "lung", "biospecimen.age": 40}, self.contributor
+        )
+
+        slugs = list(
+            AnnotationValue.objects.filter(entity=entity).values_list("slug", flat=True)
+        )
+        self.assertEqual(len(slugs), 2)
+        self.assertEqual(len(set(slugs)), 2)
+
+
+class AddAnnotationsConcurrencyTest(TransactionTestCase):
+    """Test concurrent writes of the same annotation value."""
+
+    def setUp(self):
+        super().setUp()
+        self.entity = Entity.objects.create(name="Entity", contributor=self.contributor)
+        group = AnnotationGroup.objects.create(
+            name="biospecimen", label="Biospecimen", sort_order=1
+        )
+        self.organ = AnnotationField.objects.create(
+            name="organ",
+            label="Organ",
+            type=AnnotationType.STRING.value,
+            sort_order=1,
+            group=group,
+        )
+        AnnotationValue.objects.create(
+            entity=self.entity,
+            field=self.organ,
+            value="liver",
+            contributor=self.contributor,
+        )
+
+    def _wait_for_lock_wait(self, pid: int):
+        """Wait until the connection with the given backend pid waits for a lock."""
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s",
+                    [pid],
+                )
+                if cursor.fetchone()[0] == "Lock":
+                    return
+            time.sleep(0.05)
+        self.fail("The connection does not wait for a lock.")
+
+    def test_delete_waiting_for_concurrent_replace_deletes_new_value(self):
+        replaced = threading.Event()
+        release = threading.Event()
+        delete_started = threading.Event()
+        delete_pid = []
+        errors = []
+
+        def write(value):
+            try:
+                with transaction.atomic():
+                    if value is None:
+                        with connection.cursor() as cursor:
+                            cursor.execute("SELECT pg_backend_pid()")
+                            delete_pid.append(cursor.fetchone()[0])
+                        delete_started.set()
+                    AnnotationValue.objects.add_annotations(
+                        [
+                            {
+                                "entity": self.entity,
+                                "field": self.organ,
+                                "contributor": self.contributor,
+                                "value": value,
+                            }
+                        ]
+                    )
+                    if value is not None:
+                        replaced.set()
+                        release.wait(timeout=10)
+            except Exception as error:
+                errors.append(error)
+            finally:
+                connection.close()
+
+        replace = threading.Thread(target=write, args=("lung",))
+        delete = threading.Thread(target=write, args=(None,))
+        replace.start()
+        try:
+            self.assertTrue(replaced.wait(timeout=10))
+            delete.start()
+            self.assertTrue(delete_started.wait(timeout=10))
+            # The delete waits for the lock on the value that the replace holds.
+            self._wait_for_lock_wait(delete_pid[0])
+        finally:
+            release.set()
+            replace.join()
+            if delete.ident is not None:
+                delete.join()
+
+        self.assertEqual(errors, [])
+        # The delete committed last, so no value is live.
+        self.assertFalse(
+            AnnotationValue.objects.filter(
+                entity=self.entity, field=self.organ
+            ).exists()
+        )
 
 
 class FilterAnnotations(TestCase):

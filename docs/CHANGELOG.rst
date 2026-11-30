@@ -71,6 +71,13 @@ Changed
   uses ``GENESIS_MAX_DOWNLOAD_THREADS`` workers (default ``3``) instead of one
   per 100 files. ``paralelize`` in ``resolwe.storage.connectors.utils``
   returns the results of the workers instead of their futures
+- ``AnnotationValue.objects.add_annotations``, which the bulk endpoint of
+  annotation values and ``Entity.update_annotations`` use, writes each batch
+  of up to 1000 values with one ``UPDATE`` and one ``INSERT`` instead of one
+  ``save`` per value. It locks the live values in the order of entity and
+  field ids, so concurrent writers wait for each other instead of
+  deadlocking. A request that sets an unchanged value now also locks that
+  value until it commits
 
 
 ===================

@@ -2,6 +2,7 @@
 
 import abc
 import datetime
+import operator
 import re
 from collections import defaultdict
 from enum import Enum
@@ -22,14 +23,16 @@ from typing import (
 
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
+from django.utils.text import slugify
 
+from resolwe.auditlog.auditmanager import AccessType, AuditManager
 from resolwe.flow.models.base import (
     MAX_SLUG_LENGTH,
     BaseManager,
     BaseModel,
     ResolweSlugField,
 )
-from resolwe.flow.models.fields import VersionField
+from resolwe.flow.models.fields import MAX_SLUG_SEQUENCE_DIGITS, VersionField
 from resolwe.permissions.models import (
     PermissionInterface,
     PermissionObject,
@@ -477,72 +480,115 @@ class AnnotationValueManager(BaseManager["AnnotationValue", PermissionQuerySet])
         """Return only the values with delete marker not set."""
         return super().get_queryset().filter(deleted=False)
 
+    @transaction.atomic
     def add_annotations(
         self, annotations: Iterable[AddAnnotationDict]
     ) -> list["AnnotationValue"]:
         """Bulk add annotations.
 
-        We have to consider the possibilities:
-        - the value is not a delete marker:
-          - the existing value exists:
-            - create a new entry and set deleted to true on the existing one if the value
-              has actually changed.
-          - the value does not exist yet or is deleted: create a new entry.
-        - the value is a delete marker:
-          - the existing value exists: set deleted to true.
+        A value that differs from the live value of its field on its entity
+        replaces it, the value ``None`` deletes the live value, and a value equal
+        to the live one changes nothing. When a field and entity pair is given
+        more than once, the last value is used.
+
+        Each batch is written set-based. The live values are locked in the order
+        of entity and field ids, so concurrent writers take the locks in the same
+        order and wait for each other instead of deadlocking. A pair without a
+        live value has no row to lock, so two writers that create its first value
+        at the same time both create one. One UPDATE marks the replaced and
+        deleted values, and one INSERT creates the new ones, except that new
+        values whose generated slugs would collide are inserted in separate
+        statements.
+
+        :return: the created values, in the order of their first occurrence in
+            ``annotations``.
+        :raises ValidationError: when a new value does not pass validation.
         """
 
-        def is_delete_marker(value):
-            """Is the value a delete marker."""
-            return value is None
-
-        def combine_query(query: models.Q, data: dict) -> models.Q:
-            """Combine the query with the data."""
-            return query | models.Q(field=data["field"], entity=data["entity"])
+        def pairs_query(keys: Iterable[tuple[int, int]]) -> models.Q:
+            """Return the query matching the given entity and field id pairs."""
+            fields_by_entity = defaultdict(list)
+            for entity_id, field_id in keys:
+                fields_by_entity[entity_id].append(field_id)
+            return reduce(
+                operator.or_,
+                (
+                    models.Q(entity_id=entity_id, field_id__in=field_ids)
+                    for entity_id, field_ids in fields_by_entity.items()
+                ),
+            )
 
         # Make method more general for use in classed derived from AnnotationValue.
         Model = self.model
+        slug_field = Model._meta.get_field("slug")
+
+        def slug_base(value: "AnnotationValue") -> str:
+            """Return the generated slug of a new value without its sequence number.
+
+            It must match the slug that ``ResolweSlugField.pre_save`` looks up.
+            """
+            slug = slugify(slug_field._get_populate_from_value(value))
+            return slugify(slug[: slug_field.max_length - MAX_SLUG_SEQUENCE_DIGITS - 1])
+
         # The annotations are processed in batches to avoid creating too complex
         # queries. The BATCH_SIZE determines the size of the batch.
         BATCH_SIZE = 1000
-        created = []
-        for batch in batched(annotations, BATCH_SIZE):
-            to_process = {(data["field"].pk, data["entity"].pk): data for data in batch}
-            # Create a mapping to easy access the existing values.
+        to_process = {
+            (data["entity"].pk, data["field"].pk): data for data in annotations
+        }
+        # The slug of a new value contains the name of its field group.
+        models.prefetch_related_objects(
+            [data["field"] for data in to_process.values()], "group"
+        )
+        created = {}
+        for batch in batched(sorted(to_process), BATCH_SIZE):
             existing_values = {
-                (value.field_id, value.entity_id): value
-                for value in Model.objects.filter(
-                    reduce(combine_query, batch, models.Q())
-                )
+                (value.entity_id, value.field_id): value
+                for value in self.get_queryset()
+                .filter(pairs_query(batch))
+                .order_by("entity_id", "field_id", "pk")
+                .select_for_update(no_key=True)
             }
-            # We have to:
-            # - create new values
-            # - create new values and delete existing ones if the value has changed
-            # - delete values with None
-            to_delete = []
-            to_create = []
-            for key, data in to_process.items():
-                if existing_value := existing_values.get(key):
-                    if is_delete_marker(data["value"]):
-                        to_delete.append(existing_value.pk)
-                    elif existing_value.value != data["value"]:
-                        to_create.append(data)
-                        to_delete.append(existing_value.pk)
-                elif not is_delete_marker(data["value"]):
-                    to_create.append(data)
+            changed = []
+            new_values = []
+            for key in batch:
+                data = to_process[key]
+                existing_value = existing_values.get(key)
+                # A delete is always written: the live value may have been
+                # replaced by a concurrent writer while this one waited for the
+                # lock, and then the query above does not return it.
+                if data["value"] is None:
+                    changed.append(key)
+                elif existing_value is None or existing_value.value != data["value"]:
+                    changed.append(key)
+                    new_values.append(Model(**data))
 
-            # Create new objects we must call the save method to set the delete marker.
-            created_values = [Model(**data) for data in to_create]
-            for value in created_values:
-                value.save()
+            for value in new_values:
+                annotation_value_validator.validate(value, raise_exception=True)
+            # The UPDATE matches by field and entity, not by the locked rows, so it
+            # also replaces a value that a concurrent writer committed while this
+            # one waited for the lock above.
+            if changed:
+                self.get_queryset().filter(pairs_query(changed)).update(deleted=True)
+            # The slug of each new value gets the first free sequence number in
+            # the database, not among the other values of the same INSERT, so the
+            # values whose slugs would collide are inserted one INSERT after
+            # another.
+            remaining = new_values
+            while remaining:
+                slugs = set()
+                insert, deferred = [], []
+                for value in remaining:
+                    slug = slug_base(value)
+                    (deferred if slug in slugs else insert).append(value)
+                    slugs.add(slug)
+                self.bulk_create(insert)
+                remaining = deferred
+            for value in new_values:
+                AuditManager.register_access(Model, value.pk, AccessType.CREATE)
+                created[(value.entity_id, value.field_id)] = value
 
-            created.extend(created_values)
-            # Mark objects as deleted.
-            if to_delete:
-                Model.objects.filter(pk__in=to_delete).update(deleted=True)
-
-        # Only return created objects.
-        return created
+        return [created[key] for key in to_process if key in created]
 
 
 def _slug_for_annotation_value(instance: "AnnotationValue") -> str:
