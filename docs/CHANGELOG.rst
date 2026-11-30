@@ -20,6 +20,11 @@ Added
 
 Fixed
 -----
+- Rebuild the full-text search vectors of collections, entities and data
+  only when the username, first name or last name of their contributor or
+  owner changes, not on every update of the user, such as the
+  ``last_login`` update on each login. The migration takes a lock on
+  ``auth_user`` only and fails after 5 seconds if it cannot get it
 - The ``text`` filter of the entity endpoint matches annotation values
   again: the entity search vector includes the labels of the annotation
   values and their vocabulary values. Changes appear in search after the

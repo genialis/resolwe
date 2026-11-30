@@ -1983,6 +1983,136 @@ class AnnotationSearchMigrationLockTest(TestCase):
         self.assertEqual(locked, {"flow_annotationvalue"})
 
 
+class UserSearchTriggerMixin:
+    """Objects whose search vectors hold the names of their contributor and owner.
+
+    ``self.contributor`` contributes the collection, the entity and the data, and
+    ``self.user`` owns them.
+    """
+
+    def _create_objects(self):
+        process = Process.objects.create(
+            name="Process", contributor=self.contributor, type="data:test:"
+        )
+        collection = Collection.objects.create(
+            name="Collection", contributor=self.contributor
+        )
+        collection.set_permission(Permission.OWNER, self.user)
+        entity = Entity.objects.create(
+            name="Entity", contributor=self.contributor, collection=collection
+        )
+        data = Data.objects.create(
+            name="Data",
+            contributor=self.contributor,
+            process=process,
+            collection=collection,
+            entity=entity,
+            status=Data.STATUS_DONE,
+        )
+        return collection, entity, data
+
+    def _row_versions(self):
+        """Return the physical locations of the rows, which change on any update."""
+        versions = {}
+        with connection.cursor() as cursor:
+            for table in ["flow_collection", "flow_entity", "flow_data"]:
+                cursor.execute(f"SELECT id, ctid::text FROM {table} ORDER BY id")
+                versions[table] = cursor.fetchall()
+        return versions
+
+    def _search(self, model, text):
+        query = SearchQuery(text, config="simple_unaccent")
+        return set(model.objects.filter(search=query).values_list("pk", flat=True))
+
+
+class UserSearchTriggerTest(UserSearchTriggerMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.collection, self.entity, self.data = self._create_objects()
+
+    def test_login_does_not_update_objects(self):
+        versions = self._row_versions()
+
+        for user in [self.contributor, self.user]:
+            user.last_login = datetime.datetime.now(tz=get_current_timezone())
+            user.save(update_fields=["last_login"])
+
+        self.assertEqual(self._row_versions(), versions)
+
+    def test_name_changes_update_search(self):
+        objects = {
+            Collection: self.collection.pk,
+            Entity: self.entity.pk,
+            Data: self.data.pk,
+        }
+        changes = [
+            (self.contributor, "username", "contributorrenamed"),
+            (self.contributor, "first_name", "Contributorfirst"),
+            (self.contributor, "last_name", "Contributorlast"),
+            (self.user, "username", "ownerrenamed"),
+            (self.user, "first_name", "Ownerfirst"),
+            (self.user, "last_name", "Ownerlast"),
+        ]
+        for user, field, value in changes:
+            with self.subTest(user=user.pk, field=field):
+                setattr(user, field, value)
+                user.save(update_fields=[field])
+                for model, pk in objects.items():
+                    self.assertEqual(self._search(model, value), {pk})
+
+    def test_migration_locks_only_auth_user(self):
+        """Recreate only the auth_user triggers.
+
+        Reloading the whole trigger files would also hold SHARE ROW EXCLUSIVE
+        locks on flow_collection, flow_entity, flow_data and
+        permissions_permissionmodel until the migration commits.
+        """
+        migration = importlib.import_module(
+            "resolwe.flow.migrations.0040_auth_user_search_triggers_on_name_change"
+        )
+        schema_editor = SimpleNamespace(connection=connection)
+        for step in [migration.remove_trigger_condition, migration.load_triggers]:
+            with self.subTest(step=step.__name__), transaction.atomic():
+                step(None, schema_editor)
+                with connection.cursor() as cursor:
+                    # Every lock mode that conflicts with writers.
+                    cursor.execute(
+                        "SELECT DISTINCT pg_class.relname FROM pg_locks "
+                        "JOIN pg_class ON pg_class.oid = pg_locks.relation "
+                        "WHERE pg_locks.pid = pg_backend_pid() "
+                        "AND pg_class.relnamespace <> 'pg_catalog'::regnamespace "
+                        "AND pg_locks.mode IN ('ShareLock', "
+                        "'ShareRowExclusiveLock', 'ExclusiveLock', "
+                        "'AccessExclusiveLock')"
+                    )
+                    locked = {row[0] for row in cursor.fetchall()}
+                self.assertEqual(locked, {"auth_user"})
+
+
+class UserSearchTriggerMigrationTest(UserSearchTriggerMixin, TransactionTestCase):
+    def _login(self):
+        self.contributor.last_login = datetime.datetime.now(tz=get_current_timezone())
+        self.contributor.save(update_fields=["last_login"])
+
+    def test_migration_reverses(self):
+        self._create_objects()
+        try:
+            call_command(
+                "migrate", "flow", "0039_queue_annotated_entity_search", verbosity=0
+            )
+            # Without the condition a login updates the objects again.
+            versions = self._row_versions()
+            self._login()
+            for table, rows in self._row_versions().items():
+                self.assertNotEqual(rows, versions[table], table)
+        finally:
+            call_command("migrate", "flow", verbosity=0)
+
+        versions = self._row_versions()
+        self._login()
+        self.assertEqual(self._row_versions(), versions)
+
+
 class EntitySearchTaskTest(SimpleTestCase):
     @patch("resolwe.flow.managers.listener.listener.logger")
     @patch("resolwe.flow.managers.listener.listener.rebuild_entity_search")

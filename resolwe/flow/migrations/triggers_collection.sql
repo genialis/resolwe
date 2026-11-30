@@ -137,6 +137,7 @@ CREATE OR REPLACE TRIGGER userpermission_collection_adt
 
 
 -- Trigger after update contributor.
+-- The trigger is in triggers_auth_user.sql.
 CREATE OR REPLACE FUNCTION collection_contributor_aut()
     RETURNS TRIGGER
     LANGUAGE plpgsql
@@ -149,13 +150,9 @@ CREATE OR REPLACE FUNCTION collection_contributor_aut()
     END;
     $$;
 
-CREATE OR REPLACE TRIGGER collection_contributor_aut
-    AFTER UPDATE
-    ON auth_user
-    FOR EACH ROW EXECUTE PROCEDURE collection_contributor_aut();
-
 
 -- Trigger after update owner.
+-- The trigger is in triggers_auth_user.sql.
 CREATE OR REPLACE FUNCTION collection_owner_aut()
     RETURNS TRIGGER
     LANGUAGE plpgsql
@@ -177,8 +174,3 @@ CREATE OR REPLACE FUNCTION collection_owner_aut()
         RETURN NEW;
     END;
     $$;
-
-CREATE OR REPLACE TRIGGER collection_owner_aut
-    AFTER UPDATE
-    ON auth_user
-    FOR EACH ROW EXECUTE PROCEDURE collection_owner_aut();
