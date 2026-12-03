@@ -47,6 +47,12 @@ Fixed
 - Reject an annotation field vocabulary that does not map values to labels
   with a validation error; values of such a field failed with an
   ``AttributeError``
+- Fix saving an annotation field after ``refresh_from_db``: the save
+  compared the vocabulary and type with the ones the instance was created
+  with, so a change back to them did not relabel or revalidate the values
+- Fix loading an annotation field with ``defer``, ``only`` or
+  ``refresh_from_db(fields=...)`` that leave out the vocabulary or the type:
+  it failed with a ``RecursionError``
 - Return ``404`` instead of ``500`` from the observer ``subscribe``
   endpoint when the websocket of the session closes during the request and
   its disconnect handler deletes the new subscription

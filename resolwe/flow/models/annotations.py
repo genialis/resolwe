@@ -317,10 +317,39 @@ class AbstractAnnotationField(models.Model):
         abstract = True
 
     def __init__(self, *args, **kwargs):
-        """Store original vocabulary to private variable."""
+        """Store the saved vocabulary and type to compare them on save."""
         super().__init__(*args, **kwargs)
-        self._original_vocabulary = self.vocabulary
-        self._original_type = self.type
+        # Reading a deferred field here would load it through a query that
+        # creates another instance with deferred fields, without end. Its
+        # snapshot is stored when it is loaded, and a value assigned without
+        # loading differs from DEFERRED, so the save counts it as changed.
+        deferred_fields = self.get_deferred_fields()
+        self._original_vocabulary = (
+            models.DEFERRED if "vocabulary" in deferred_fields else self.vocabulary
+        )
+        self._original_type = (
+            models.DEFERRED if "type" in deferred_fields else self.type
+        )
+
+    def refresh_from_db(self, using=None, fields=None, from_queryset=None):
+        """Reload the field and store the reloaded vocabulary and type as saved.
+
+        The deferred loading of a field calls this method too.
+        """
+        # The reload consumes fields, which may be a one-shot iterator.
+        if fields is not None:
+            fields = frozenset(fields)
+        super().refresh_from_db(using=using, fields=fields, from_queryset=from_queryset)
+        # Without fields, the deferred fields are not reloaded.
+        reloaded = (
+            fields
+            if fields is not None
+            else {"vocabulary", "type"} - self.get_deferred_fields()
+        )
+        if "vocabulary" in reloaded:
+            self._original_vocabulary = self.vocabulary
+        if "type" in reloaded:
+            self._original_type = self.type
 
     @staticmethod
     def add_to_collection(source: "Collection", destination: "Collection"):
