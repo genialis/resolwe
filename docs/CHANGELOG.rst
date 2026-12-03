@@ -47,6 +47,12 @@ Fixed
 - Reject an annotation field vocabulary that does not map values to labels
   with a validation error; values of such a field failed with an
   ``AttributeError``
+- Fix annotation values written while their field changes: a value could
+  pass validation against the vocabulary or type the change replaced, or
+  keep the label of the replaced vocabulary. Writers of annotation values,
+  including the duplication of entities, now lock their fields ``FOR
+  SHARE`` before any value, so a change of a field and the writes of its
+  values wait for each other
 - Return ``404`` instead of ``500`` from the observer ``subscribe``
   endpoint when the websocket of the session closes during the request and
   its disconnect handler deletes the new subscription

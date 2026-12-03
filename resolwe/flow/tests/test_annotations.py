@@ -27,6 +27,7 @@ from resolwe.flow.models.annotations import (
     AnnotationType,
     AnnotationValue,
 )
+from resolwe.flow.models.utils import bulk_duplicate_entity
 from resolwe.flow.serializers.annotations import (
     AnnotationFieldSerializer,
     AnnotationValueSerializer,
@@ -810,6 +811,289 @@ class AnnotationFieldRelabelConcurrencyTest(TransactionTestCase):
         # The value was deleted before the relabel could change it, so the history
         # keeps the label it had.
         self.assertEqual(AnnotationValue.all_objects.get(pk=self.value.pk).label, "A")
+
+
+class AnnotationFieldChangeConcurrencyTest(TransactionTestCase):
+    """Test writing annotation values while their field changes."""
+
+    def setUp(self):
+        super().setUp()
+        self.collection = Collection.objects.create(
+            name="Collection", contributor=self.contributor
+        )
+        group = AnnotationGroup.objects.create(
+            name="group", label="Annotation group", sort_order=1
+        )
+        self.field = AnnotationField.objects.create(
+            name="field",
+            label="field",
+            type=AnnotationType.STRING.value,
+            sort_order=1,
+            group=group,
+            vocabulary={"a": "A", "b": "B", "c": "C"},
+        )
+        self.other_field = AnnotationField.objects.create(
+            name="other",
+            label="other",
+            type=AnnotationType.STRING.value,
+            sort_order=2,
+            group=group,
+        )
+        self.collection.annotation_fields.add(self.field, self.other_field)
+        self.annotated = Entity.objects.create(
+            name="Annotated", contributor=self.contributor, collection=self.collection
+        )
+        AnnotationValue.objects.create(
+            entity=self.annotated,
+            field=self.field,
+            value="a",
+            contributor=self.contributor,
+        )
+        self.entity = Entity.objects.create(
+            name="Entity", contributor=self.contributor, collection=self.collection
+        )
+
+    def _run_concurrently(self, first, second) -> tuple[list, list]:
+        """Run the transactions so that the second one waits for the first.
+
+        The first transaction stays open until the second one waits for a lock,
+        or fails the test when it does not. The functions get no arguments and
+        run in their own threads and transactions.
+
+        :return: the errors of the first and of the second transaction.
+        """
+        first_done = threading.Event()
+        release = threading.Event()
+        second_started = threading.Event()
+        second_pid = []
+        first_errors, second_errors = [], []
+
+        def run_first():
+            try:
+                with transaction.atomic():
+                    try:
+                        first()
+                    finally:
+                        first_done.set()
+                    release.wait(timeout=10)
+            except Exception as error:
+                first_errors.append(error)
+            finally:
+                connection.close()
+
+        def run_second():
+            try:
+                with transaction.atomic():
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT pg_backend_pid()")
+                        second_pid.append(cursor.fetchone()[0])
+                    second_started.set()
+                    second()
+            except Exception as error:
+                second_errors.append(error)
+            finally:
+                connection.close()
+
+        first_thread = threading.Thread(target=run_first)
+        second_thread = threading.Thread(target=run_second)
+        first_thread.start()
+        try:
+            self.assertTrue(first_done.wait(timeout=10))
+            self.assertEqual(first_errors, [])
+            second_thread.start()
+            self.assertTrue(second_started.wait(timeout=10))
+            self._wait_for_lock_wait(second_pid[0])
+        finally:
+            release.set()
+            first_thread.join()
+            if second_thread.ident is not None:
+                second_thread.join()
+        return first_errors, second_errors
+
+    def _wait_for_lock_wait(self, pid: int):
+        """Wait until the connection with the given backend pid waits for a lock."""
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s",
+                    [pid],
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    self.fail("The connection finished without waiting for a lock.")
+                if row[0] == "Lock":
+                    return
+            time.sleep(0.05)
+        self.fail("The connection does not wait for a lock.")
+
+    def _change_vocabulary(self, vocabulary: dict[str, str]):
+        """Return a function that saves the field with the given vocabulary."""
+
+        def change():
+            field = AnnotationField.objects.get(pk=self.field.pk)
+            field.vocabulary = vocabulary
+            field.save()
+
+        return change
+
+    def _add_annotations(self, values: dict[AnnotationField, Any]):
+        """Return a function that writes the values with ``add_annotations``.
+
+        The fields are the instances loaded before the transaction starts, as a
+        request loads them before it writes.
+        """
+
+        def write():
+            AnnotationValue.objects.add_annotations(
+                [
+                    {
+                        "field": field,
+                        "entity": self.entity,
+                        "value": value,
+                        "contributor": self.contributor,
+                    }
+                    for field, value in values.items()
+                ]
+            )
+
+        return write
+
+    def _save_value(self, value: Any):
+        """Return a function that writes the value with ``AnnotationValue.save``."""
+        annotation_value = AnnotationValue(
+            entity=self.entity,
+            field=self.field,
+            value=value,
+            contributor=self.contributor,
+        )
+        return annotation_value.save
+
+    def _live_values(self) -> dict[int, tuple[Any, Any]]:
+        """Return the value and label of the live values by entity id."""
+        return {
+            value.entity_id: (value.value, value.label)
+            for value in AnnotationValue.objects.filter(field=self.field)
+        }
+
+    def _assert_value_rejected(self, writer):
+        """Assert the writer waiting for the removal of 'c' is rejected."""
+        first_errors, second_errors = self._run_concurrently(
+            self._change_vocabulary({"a": "A", "b": "B"}), writer
+        )
+        self.assertEqual(first_errors, [])
+        self.assertEqual(len(second_errors), 1)
+        self.assertIsInstance(second_errors[0], ValidationError)
+        self.field.refresh_from_db()
+        self.assertEqual(self.field.vocabulary, {"a": "A", "b": "B"})
+        self.assertEqual(self._live_values(), {self.annotated.pk: ("a", "A")})
+
+    def _assert_change_rejected(self, writer):
+        """Assert the removal of 'c' waiting for the writer of 'c' is rejected."""
+        first_errors, second_errors = self._run_concurrently(
+            writer, self._change_vocabulary({"a": "A", "b": "B"})
+        )
+        self.assertEqual(first_errors, [])
+        self.assertEqual(len(second_errors), 1)
+        self.assertIsInstance(second_errors[0], ValidationError)
+        self.field.refresh_from_db()
+        self.assertEqual(self.field.vocabulary, {"a": "A", "b": "B", "c": "C"})
+        self.assertEqual(
+            self._live_values(),
+            {self.annotated.pk: ("a", "A"), self.entity.pk: ("c", "C")},
+        )
+
+    def test_add_annotations_waiting_for_vocabulary_change_is_rejected(self):
+        self._assert_value_rejected(self._add_annotations({self.field: "c"}))
+
+    def test_save_waiting_for_vocabulary_change_is_rejected(self):
+        self._assert_value_rejected(self._save_value("c"))
+
+    def test_vocabulary_change_waiting_for_add_annotations_is_rejected(self):
+        self._assert_change_rejected(self._add_annotations({self.field: "c"}))
+
+    def test_vocabulary_change_waiting_for_save_is_rejected(self):
+        self._assert_change_rejected(self._save_value("c"))
+
+    def test_add_annotations_waiting_for_relabel_uses_new_label(self):
+        first_errors, second_errors = self._run_concurrently(
+            self._change_vocabulary({"a": "A2", "b": "B", "c": "C"}),
+            self._add_annotations({self.field: "a"}),
+        )
+        self.assertEqual((first_errors, second_errors), ([], []))
+        self.assertEqual(
+            self._live_values(),
+            {self.annotated.pk: ("a", "A2"), self.entity.pk: ("a", "A2")},
+        )
+
+    def test_save_waiting_for_relabel_uses_new_label(self):
+        first_errors, second_errors = self._run_concurrently(
+            self._change_vocabulary({"a": "A2", "b": "B", "c": "C"}),
+            self._save_value("a"),
+        )
+        self.assertEqual((first_errors, second_errors), ([], []))
+        self.assertEqual(
+            self._live_values(),
+            {self.annotated.pk: ("a", "A2"), self.entity.pk: ("a", "A2")},
+        )
+
+    def test_add_annotations_waiting_for_type_change_is_rejected(self):
+        def change_type():
+            field = AnnotationField.objects.get(pk=self.other_field.pk)
+            field.type = AnnotationType.INTEGER.value
+            field.save()
+
+        first_errors, second_errors = self._run_concurrently(
+            change_type, self._add_annotations({self.other_field: "text"})
+        )
+        self.assertEqual(first_errors, [])
+        self.assertEqual(len(second_errors), 1)
+        self.assertIsInstance(second_errors[0], ValidationError)
+        self.assertFalse(
+            AnnotationValue.objects.filter(field=self.other_field).exists()
+        )
+
+    def _assert_relabel_and_write_finish(self, relabel_first: bool):
+        """Assert the value written with a relabel gets the new label.
+
+        The write of two fields replaces a value that the relabel changes, so
+        each transaction waits for the other's locks.
+        """
+        AnnotationValue.objects.create(
+            entity=self.entity,
+            field=self.field,
+            value="a",
+            contributor=self.contributor,
+        )
+        write = self._add_annotations({self.field: "b", self.other_field: "x"})
+        relabel = self._change_vocabulary({"a": "A2", "b": "B2", "c": "C"})
+        first, second = (relabel, write) if relabel_first else (write, relabel)
+        first_errors, second_errors = self._run_concurrently(first, second)
+        self.assertEqual((first_errors, second_errors), ([], []))
+        self.assertEqual(self._live_values()[self.entity.pk], ("b", "B2"))
+
+    def test_add_annotations_of_two_fields_waiting_for_relabel_use_new_label(self):
+        self._assert_relabel_and_write_finish(relabel_first=True)
+
+    def test_relabel_waiting_for_add_annotations_relabels_new_value(self):
+        self._assert_relabel_and_write_finish(relabel_first=False)
+
+    def test_duplicate_waiting_for_relabel_copies_new_label(self):
+        self.collection.set_permission(Permission.EDIT, self.contributor)
+
+        def duplicate():
+            bulk_duplicate_entity(
+                Entity.objects.filter(pk=self.annotated.pk),
+                inherit_collection=True,
+                contributor=self.contributor,
+            )
+
+        first_errors, second_errors = self._run_concurrently(
+            self._change_vocabulary({"a": "A2", "b": "B", "c": "C"}), duplicate
+        )
+        self.assertEqual((first_errors, second_errors), ([], []))
+        copy = Entity.objects.exclude(pk__in=[self.annotated.pk, self.entity.pk]).get()
+        self.assertEqual(self._live_values()[copy.pk], ("a", "A2"))
 
 
 class FilterAnnotations(TestCase):

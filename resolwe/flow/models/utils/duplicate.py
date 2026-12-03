@@ -504,6 +504,16 @@ def bulk_duplicate_entity(
             new_entity.collection.annotation_fields.add(
                 *old_entity.collection.annotation_fields.all()
             )
+    # The copies are not validated. A change of a field validates the values
+    # committed before it, the copied ones too, so a copy is valid once its
+    # field is locked. Its label is computed again with the locked field, since
+    # a change may have committed after the source value was read.
+    fields = AnnotationField.lock_for_values(
+        value.field_id for value in new_annotations
+    )
+    for value in new_annotations:
+        value.field = fields[value.field_id]
+        value.recompute_label()
     AnnotationValue.objects.bulk_create(new_annotations)
 
     # Check permissions when collection is inherited.

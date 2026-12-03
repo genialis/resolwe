@@ -17,6 +17,7 @@ from typing import (
     Mapping,
     MutableSequence,
     Optional,
+    Self,
     Sequence,
     Type,
     TypedDict,
@@ -369,6 +370,36 @@ class AbstractAnnotationField(models.Model):
             raise ValidationError(f"Field '{path}' does not exist.")
         return field
 
+    @classmethod
+    def lock_for_values(cls, field_ids: Iterable[int]) -> dict[int, Self]:
+        """Lock the given fields against changes and return them by id.
+
+        A writer of annotation values calls this in its transaction before it
+        touches any value, and validates and labels the values with the
+        returned fields. The rows are locked ``FOR SHARE`` in the order of their
+        ids, so writers do not block each other, while a change of a field
+        waits for the writers of its values and the writers wait for it. A
+        writer that waited gets the field as the change committed it. Locking
+        the fields before the values keeps the lock order of the field save,
+        which updates the field before it relabels the values. A transaction
+        that changes several fields must change them in the order of their
+        ids, or it can deadlock with a writer of their values.
+
+        :raises ValidationError: when a field does not exist.
+        """
+        field_ids = sorted(set(field_ids))
+        fields = {
+            field.pk: field
+            for field in cls._base_manager.raw(
+                f"SELECT * FROM {cls._meta.db_table} WHERE id = ANY(%s) "
+                "ORDER BY id FOR SHARE",
+                [field_ids],
+            )
+        }
+        if missing := set(field_ids) - fields.keys():
+            raise ValidationError(f"Annotation fields {sorted(missing)} do not exist.")
+        return fields
+
     @transaction.atomic
     def save(self, *args, update_fields=None, **kwargs):
         """Save the field and revalidate and relabel its values when needed.
@@ -540,6 +571,11 @@ class AnnotationValueManager(BaseManager["AnnotationValue", PermissionQuerySet])
         to the live one changes nothing. When a field and entity pair is given
         more than once, the last value is used.
 
+        The fields are locked first (see
+        :meth:`AbstractAnnotationField.lock_for_values`), and the new values are
+        validated and labelled with the locked fields, so a concurrent change of
+        a field and the write of its values do not interleave.
+
         Each batch is written set-based. The live values are locked in the order
         of entity and field ids, so concurrent writers take the locks in the same
         order and wait for each other instead of deadlocking. A pair without a
@@ -585,10 +621,13 @@ class AnnotationValueManager(BaseManager["AnnotationValue", PermissionQuerySet])
         to_process = {
             (data["entity"].pk, data["field"].pk): data for data in annotations
         }
+        FieldModel = Model._meta.get_field("field").related_model
+        fields = FieldModel.lock_for_values(field_id for _, field_id in to_process)
+        to_process = {
+            key: {**data, "field": fields[key[1]]} for key, data in to_process.items()
+        }
         # The slug of a new value contains the name of its field group.
-        models.prefetch_related_objects(
-            [data["field"] for data in to_process.values()], "group"
-        )
+        models.prefetch_related_objects(list(fields.values()), "group")
         created = {}
         for batch in batched(sorted(to_process), BATCH_SIZE):
             existing_values = {
@@ -743,7 +782,14 @@ class AbstractAnnotationValue(BaseModel):
 
     @transaction.atomic
     def save(self, *args, **kwargs):
-        """Save the annotation value after validation has passed."""
+        """Save the annotation value after validation has passed.
+
+        The field is locked before any value (see
+        :meth:`AbstractAnnotationField.lock_for_values`), and the value is
+        validated and labelled with the locked field.
+        """
+        FieldModel = type(self)._meta.get_field("field").related_model
+        self.field = FieldModel.lock_for_values([self.field_id])[self.field_id]
         # Set deleted on other instances with the same field and entity.
         if self._state.adding:
             type(self).all_objects.filter(
@@ -752,9 +798,9 @@ class AbstractAnnotationValue(BaseModel):
 
         if not self.delete_marker:
             annotation_value_validator.validate(self, raise_exception=True)
-            # Make sure the label is always set.
-            if "label" not in self._value:
-                self.recompute_label()
+            # The label computed earlier may come from a vocabulary that a
+            # concurrent change replaced.
+            self.recompute_label()
         super().save(*args, **kwargs)
 
     def recompute_label(self):
