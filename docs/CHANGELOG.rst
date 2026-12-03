@@ -53,6 +53,12 @@ Fixed
   including the duplication of entities, now lock their fields ``FOR
   SHARE`` before any value, so a change of a field and the writes of its
   values wait for each other
+- Fix saving an annotation field after ``refresh_from_db``: the save
+  compared the vocabulary and type with the ones the instance was created
+  with, so a change back to them did not relabel or revalidate the values
+- Fix loading an annotation field with ``defer``, ``only`` or
+  ``refresh_from_db(fields=...)`` that leave out the vocabulary or the type:
+  it failed with a ``RecursionError``
 - Return ``404`` instead of ``500`` from the observer ``subscribe``
   endpoint when the websocket of the session closes during the request and
   its disconnect handler deletes the new subscription
