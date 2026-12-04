@@ -8,6 +8,7 @@ from django.db import IntegrityError, models, transaction
 from django.utils import timezone
 
 from resolwe.flow.models import AnnotationField, AnnotationValue
+from resolwe.flow.models.annotations import annotation_value_validator
 from resolwe.flow.utils import iterate_fields
 from resolwe.permissions.models import Permission, PermissionGroup, PermissionObject
 from resolwe.permissions.utils import assign_contributor_permissions, copy_permissions
@@ -504,15 +505,15 @@ def bulk_duplicate_entity(
             new_entity.collection.annotation_fields.add(
                 *old_entity.collection.annotation_fields.all()
             )
-    # The copies are not validated. A change of a field validates the values
-    # committed before it, the copied ones too, so a copy is valid once its
-    # field is locked. Its label is computed again with the locked field, since
-    # a change may have committed after the source value was read.
+    # The source values were read before the fields were locked, so a change
+    # of a field that committed meanwhile may not have seen them. Validate and
+    # label the copies with the locked fields.
     fields = AnnotationField.lock_for_values(
         value.field_id for value in new_annotations
     )
     for value in new_annotations:
         value.field = fields[value.field_id]
+        annotation_value_validator.validate(value, raise_exception=True)
         value.recompute_label()
     AnnotationValue.objects.bulk_create(new_annotations)
 

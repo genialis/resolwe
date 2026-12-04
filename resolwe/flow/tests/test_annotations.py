@@ -87,6 +87,48 @@ class AnnotationValueTest(TestCase):
         self.value.delete()
         self.field.delete()
 
+    def _deleted_field(self) -> AnnotationField:
+        """Return a field instance whose row is deleted."""
+        field = AnnotationField.objects.create(
+            name="deleted",
+            label="Deleted",
+            type=AnnotationType.STRING.value,
+            sort_order=2,
+            group=self.field.group,
+        )
+        field_id = field.pk
+        field.delete()
+        field.pk = field_id
+        return field
+
+    def test_save_with_deleted_field_is_rejected(self):
+        field = self._deleted_field()
+        value = AnnotationValue(
+            entity=self.entity, field=field, value="x", contributor=self.contributor
+        )
+        with self.assertRaisesMessage(
+            ValidationError, f"Annotation fields [{field.pk}] do not exist."
+        ):
+            value.save()
+        self.assertFalse(AnnotationValue.all_objects.filter(field_id=field.pk).exists())
+
+    def test_add_annotations_with_deleted_field_is_rejected(self):
+        field = self._deleted_field()
+        with self.assertRaisesMessage(
+            ValidationError, f"Annotation fields [{field.pk}] do not exist."
+        ):
+            AnnotationValue.objects.add_annotations(
+                [
+                    {
+                        "field": field,
+                        "entity": self.entity,
+                        "value": "x",
+                        "contributor": self.contributor,
+                    }
+                ]
+            )
+        self.assertFalse(AnnotationValue.all_objects.filter(field_id=field.pk).exists())
+
 
 class AddAnnotationsTest(TestCase):
     """Test writing annotation values of several entities at once."""
@@ -1094,6 +1136,49 @@ class AnnotationFieldChangeConcurrencyTest(TransactionTestCase):
         self.assertEqual((first_errors, second_errors), ([], []))
         copy = Entity.objects.exclude(pk__in=[self.annotated.pk, self.entity.pk]).get()
         self.assertEqual(self._live_values()[copy.pk], ("a", "A2"))
+
+    def test_duplicate_of_replaced_value_waiting_for_vocabulary_change_is_rejected(
+        self,
+    ):
+        """Reject a copy of a value that was replaced before its term was removed.
+
+        The duplication reads the source value 'c' before it waits for the
+        field, so the change of the field never sees that value.
+        """
+        self.collection.set_permission(Permission.EDIT, self.contributor)
+        AnnotationValue.objects.create(
+            entity=self.annotated,
+            field=self.field,
+            value="c",
+            contributor=self.contributor,
+        )
+
+        def replace_value_and_remove_term():
+            AnnotationValue.objects.create(
+                entity=self.annotated,
+                field=self.field,
+                value="a",
+                contributor=self.contributor,
+            )
+            self._change_vocabulary({"a": "A", "b": "B"})()
+
+        def duplicate():
+            bulk_duplicate_entity(
+                Entity.objects.filter(pk=self.annotated.pk),
+                inherit_collection=True,
+                contributor=self.contributor,
+            )
+
+        first_errors, second_errors = self._run_concurrently(
+            replace_value_and_remove_term, duplicate
+        )
+        self.assertEqual(first_errors, [])
+        self.assertEqual(len(second_errors), 1)
+        self.assertIsInstance(second_errors[0], ValidationError)
+        self.assertFalse(
+            Entity.objects.exclude(pk__in=[self.annotated.pk, self.entity.pk]).exists()
+        )
+        self.assertEqual(self._live_values(), {self.annotated.pk: ("a", "A")})
 
 
 class FilterAnnotations(TestCase):
