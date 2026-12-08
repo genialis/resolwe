@@ -53,9 +53,11 @@ Fixed
   including the duplication of entities, now lock their fields ``FOR
   SHARE`` before any value, so a change of a field and the writes of its
   values wait for each other
-- Fix saving an annotation field after ``refresh_from_db``: the save
-  compared the vocabulary and type with the ones the instance was created
-  with, so a change back to them did not relabel or revalidate the values
+- Fix saving an annotation field after another save changed its vocabulary
+  or type: the save compared them with the ones the instance was loaded
+  with, so its values kept the other labels or were not revalidated. The
+  save now compares with the stored field, read under a row lock, with or
+  without ``refresh_from_db``
 - Fix loading an annotation field with ``defer``, ``only`` or
   ``refresh_from_db(fields=...)`` that leave out the vocabulary or the type:
   it failed with a ``RecursionError``

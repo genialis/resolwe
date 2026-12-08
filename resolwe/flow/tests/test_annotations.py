@@ -878,6 +878,82 @@ class AnnotationFieldRelabelTest(TestCase):
 
         self.assertEqual(self._labels(), ["A2", "B2", "C2", "A"])
 
+    def test_stale_vocabulary_saved_relabels_values(self):
+        """A save of a vocabulary that another save changed relabels the values."""
+        original_vocabulary = {"a": "A", "b": "B", "c": "C"}
+        other = AnnotationField.objects.get(pk=self.field.pk)
+        other.vocabulary = {"a": "A2", "b": "B2", "c": "C2"}
+        other.save()
+        self.assertEqual(self._labels(), ["A2", "B2", "C2", "A"])
+
+        # The field still holds the vocabulary it was loaded with.
+        self.field.vocabulary = original_vocabulary
+        self.field.save()
+
+        self.assertEqual(self._labels(), ["A", "B", "C", "A"])
+        self.assertEqual(
+            AnnotationField.objects.get(pk=self.field.pk).vocabulary,
+            original_vocabulary,
+        )
+
+    def test_stale_type_saved_revalidates_values(self):
+        """A save of a type that another save changed revalidates the values."""
+        field = AnnotationField.objects.create(
+            name="number",
+            label="number",
+            type=AnnotationType.INTEGER.value,
+            sort_order=1,
+            group=self.group,
+        )
+        self._create_value(self.entities[0], field, 5)
+        other = AnnotationField.objects.get(pk=field.pk)
+        other.type = AnnotationType.DECIMAL.value
+        other.save()
+        self._create_value(self.entities[1], other, 1.5)
+
+        # The field still holds the type it was loaded with.
+        with self.assertRaisesMessage(
+            ValidationError, "The value '1.5' is not of the expected type 'int'."
+        ):
+            field.save()
+
+        self.assertEqual(
+            AnnotationField.objects.get(pk=field.pk).type,
+            AnnotationType.DECIMAL.value,
+        )
+
+    def test_deferred_vocabulary_not_assigned_is_not_loaded(self):
+        """A save of a field loaded without its vocabulary keeps it and the labels."""
+        field = AnnotationField.objects.defer("vocabulary").get(pk=self.field.pk)
+        field.label = "New label"
+        with CaptureQueriesContext(connection) as context:
+            field.save()
+
+        self.assertIn("vocabulary", field.get_deferred_fields())
+        self.assertEqual(
+            [
+                query["sql"]
+                for query in context.captured_queries
+                if "flow_annotationvalue" in query["sql"]
+            ],
+            [],
+        )
+        stored = AnnotationField.objects.get(pk=self.field.pk)
+        self.assertEqual(stored.label, "New label")
+        self.assertEqual(stored.vocabulary, {"a": "A", "b": "B", "c": "C"})
+        self.assertEqual(self._labels(), ["A", "B", "C", "A"])
+
+    def test_only_loaded_field_saves_and_loads_deferred_fields(self):
+        """A field loaded with only some fields saves and loads the others."""
+        field = AnnotationField.objects.only("name").get(pk=self.field.pk)
+        field.name = "renamed"
+        field.save()
+
+        self.assertEqual(field.vocabulary, {"a": "A", "b": "B", "c": "C"})
+        self.assertEqual(field.type, AnnotationType.STRING.value)
+        self.assertEqual(AnnotationField.objects.get(pk=self.field.pk).name, "renamed")
+        self.assertEqual(self._labels(), ["A", "B", "C", "A"])
+
 
 class AnnotationFieldRelabelConcurrencyTest(TransactionTestCase):
     """Test relabelling values that a concurrent transaction changes."""
@@ -967,6 +1043,63 @@ class AnnotationFieldRelabelConcurrencyTest(TransactionTestCase):
         # The value was deleted before the relabel could change it, so the history
         # keeps the label it had.
         self.assertEqual(AnnotationValue.all_objects.get(pk=self.value.pk).label, "A")
+
+    def test_concurrent_vocabulary_saves_relabel_to_last_vocabulary(self):
+        """A save waiting for a concurrent save compares with its vocabulary."""
+        # Loaded before the first save changes the vocabulary.
+        stale_field = AnnotationField.objects.get(pk=self.field.pk)
+        saved = threading.Event()
+        release = threading.Event()
+        second_started = threading.Event()
+        second_pid = []
+        errors = []
+
+        def first_save():
+            try:
+                with transaction.atomic():
+                    field = AnnotationField.objects.get(pk=self.field.pk)
+                    field.vocabulary = {"a": "A2"}
+                    field.save()
+                    saved.set()
+                    release.wait(timeout=10)
+            except Exception as error:
+                errors.append(error)
+            finally:
+                connection.close()
+
+        def second_save():
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    second_pid.append(cursor.fetchone()[0])
+                second_started.set()
+                stale_field.vocabulary = {"a": "A"}
+                stale_field.save()
+            except Exception as error:
+                errors.append(error)
+            finally:
+                connection.close()
+
+        first_thread = threading.Thread(target=first_save)
+        second_thread = threading.Thread(target=second_save)
+        first_thread.start()
+        try:
+            self.assertTrue(saved.wait(timeout=10))
+            second_thread.start()
+            self.assertTrue(second_started.wait(timeout=10))
+            # The second save waits for the lock on the field that the first holds.
+            self._wait_for_lock_wait(second_pid[0])
+        finally:
+            release.set()
+            first_thread.join()
+            if second_thread.ident is not None:
+                second_thread.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            AnnotationField.objects.get(pk=self.field.pk).vocabulary, {"a": "A"}
+        )
+        self.assertEqual(AnnotationValue.objects.get(pk=self.value.pk).label, "A")
 
 
 class AnnotationFieldChangeConcurrencyTest(TransactionTestCase):

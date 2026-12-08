@@ -317,41 +317,6 @@ class AbstractAnnotationField(models.Model):
 
         abstract = True
 
-    def __init__(self, *args, **kwargs):
-        """Store the saved vocabulary and type to compare them on save."""
-        super().__init__(*args, **kwargs)
-        # Reading a deferred field here would load it through a query that
-        # creates another instance with deferred fields, without end. Its
-        # snapshot is stored when it is loaded, and a value assigned without
-        # loading differs from DEFERRED, so the save counts it as changed.
-        deferred_fields = self.get_deferred_fields()
-        self._original_vocabulary = (
-            models.DEFERRED if "vocabulary" in deferred_fields else self.vocabulary
-        )
-        self._original_type = (
-            models.DEFERRED if "type" in deferred_fields else self.type
-        )
-
-    def refresh_from_db(self, using=None, fields=None, from_queryset=None):
-        """Reload the field and store the reloaded vocabulary and type as saved.
-
-        The deferred loading of a field calls this method too.
-        """
-        # The reload consumes fields, which may be a one-shot iterator.
-        if fields is not None:
-            fields = frozenset(fields)
-        super().refresh_from_db(using=using, fields=fields, from_queryset=from_queryset)
-        # Without fields, the deferred fields are not reloaded.
-        reloaded = (
-            fields
-            if fields is not None
-            else {"vocabulary", "type"} - self.get_deferred_fields()
-        )
-        if "vocabulary" in reloaded:
-            self._original_vocabulary = self.vocabulary
-        if "type" in reloaded:
-            self._original_type = self.type
-
     @staticmethod
     def add_to_collection(source: "Collection", destination: "Collection"):
         """Add fields from the source to the destination collection."""
@@ -433,10 +398,15 @@ class AbstractAnnotationField(models.Model):
     def save(self, *args, update_fields=None, **kwargs):
         """Save the field and revalidate and relabel its values when needed.
 
-        The values are validated when the saved vocabulary or type changes and
-        relabelled when the saved vocabulary changes. A field left out of
-        ``update_fields`` is not saved and does not count as changed. A rejected
-        change is not saved.
+        The values are validated when the saved vocabulary or type differs from
+        the stored one and relabelled when the saved vocabulary differs from
+        the stored one. The stored field is read under a row lock, so concurrent
+        saves of the field run one after another and each one compares with the
+        field the previous one stored. A new field has no values to check.
+
+        A field left out of ``update_fields``, or not loaded when the instance
+        was loaded with deferred fields and ``update_fields`` is not given, is
+        not saved and does not count as changed. A rejected change is not saved.
 
         :raises ValidationError: when the vocabulary does not map values to labels
             or the annotation values are not valid for the changed field.
@@ -444,13 +414,40 @@ class AbstractAnnotationField(models.Model):
         # The save consumes update_fields, which may be a one-shot iterator.
         if update_fields is not None:
             update_fields = frozenset(update_fields)
+            vocabulary_saved = "vocabulary" in update_fields
+            type_saved = "type" in update_fields
+        else:
+            # Django saves only the loaded fields of an instance with deferred
+            # fields. Reading a deferred field here would load it and save it.
+            deferred_fields = self.get_deferred_fields()
+            vocabulary_saved = "vocabulary" not in deferred_fields
+            type_saved = "type" not in deferred_fields
+        compared_fields = [
+            name
+            for name, saved in (("vocabulary", vocabulary_saved), ("type", type_saved))
+            if saved
+        ]
+        stored = None
+        if self.pk is not None and compared_fields:
+            # The base manager, because the default one selects the latest
+            # versions with a window function, which cannot be locked. The lock
+            # waits for the writers of the field's values, which hold the field
+            # FOR SHARE (lock_for_values), and they wait for this save.
+            stored = (
+                type(self)
+                ._base_manager.select_for_update(no_key=True)
+                .filter(pk=self.pk)
+                .values(*compared_fields)
+                .first()
+            )
         super().save(*args, update_fields=update_fields, **kwargs)
-        vocabulary_saved = update_fields is None or "vocabulary" in update_fields
-        type_saved = update_fields is None or "type" in update_fields
+        # A row that is not stored yet has no values to relabel or revalidate.
         vocabulary_changed = (
-            vocabulary_saved and self.vocabulary != self._original_vocabulary
+            stored is not None
+            and vocabulary_saved
+            and self.vocabulary != stored["vocabulary"]
         )
-        type_changed = type_saved and self.type != self._original_type
+        type_changed = stored is not None and type_saved and self.type != stored["type"]
         # The labels are looked up by value, and the relabel in SQL would match
         # the elements of a list vocabulary and write NULL values.
         if (
@@ -465,10 +462,6 @@ class AbstractAnnotationField(models.Model):
             self.revalidate_values()
         if vocabulary_changed:
             self._relabel_values()
-        if vocabulary_saved:
-            self._original_vocabulary = self.vocabulary
-        if type_saved:
-            self._original_type = self.type
 
     def _relabel_values(self):
         """Set the labels of the annotation values not marked deleted.
